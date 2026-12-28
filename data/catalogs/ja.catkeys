@@ -1,0 +1,83 @@
+1	ja	application/x-vnd.RenkuOS-Notes	0
+File	Notes		ファイル
+Edit	Notes		編集
+Format	Notes		書式
+View	Notes		表示
+New Note	Notes		新規メモ
+New Folder…	Notes		新規フォルダ…
+Open…	Notes		開く…
+Open Recent	Notes		最近開いたメモ
+No Recent Notes	Notes		最近のメモはありません
+Clear Recent	Notes		履歴を消去
+Save	Notes		保存
+Export as HTML…	Notes		HTMLで書き出し…
+Export as Markdown…	Notes		Markdownで書き出し…
+Page Setup…	Notes		ページ設定…
+Print…	Notes		印刷…
+Move to Trash	Notes		ゴミ箱へ移動
+Restore Note	Notes		メモを復元
+Empty Trash	Notes		ゴミ箱を空にする
+Quit	Notes		終了
+Undo	Notes		元に戻す
+Redo	Notes		やり直す
+Copy Note	Notes		メモをコピー
+Paste	Notes		貼り付け
+Search Notes…	Notes		メモを検索…
+Pin Note	Notes		ピン留め
+Unpin Note	Notes		ピン留め解除
+Bold	Notes		太字
+Italic	Notes		斜体
+Inline Code	Notes		インラインコード
+Heading	Notes		見出し
+Checklist	Notes		チェックリスト
+Bullet List	Notes		箇条書き
+Code Block	Notes		コードブロック
+Edit Mode	Notes		編集モード
+Split Mode	Notes		分割モード
+Preview Mode	Notes		プレビューモード
+Show Sidebar	Notes		サイドバーを表示
+Edit	Notes		編集
+Split	Notes		分割
+Preview	Notes		プレビュー
+LIBRARY	Notes		ライブラリ
+All Notes	Notes		すべてのメモ
+Pinned	Notes		ピン留め
+Trash	Notes		ゴミ箱
+FOLDERS	Notes		フォルダ
+TAGS	Notes		タグ
+New	Notes		新規
+Search (Alt+F)…	Notes		検索 (Alt+F)…
+No notes yet	Notes		メモがありません
+Create your first note with Alt+N	Notes		Alt+N で最初のメモを作成
+Select a note or press Alt+N	Notes		メモを選択するか Alt+N を押してください
+This note is in Trash	Notes		このメモはゴミ箱にあります
+Restore	Notes		復元
+Copy	Notes		コピー
+Pin	Notes		ピン
+PinnedBadge	Notes		ピン済
+Cancel	Notes		キャンセル
+Create	Notes		作成
+Create Folder	Notes		フォルダを作成
+Enter a name for the new folder	Notes		新しいフォルダ名を入力してください
+Folder name…	Notes		フォルダ名…
+Invalid folder name	Notes		フォルダ名が無効です
+Saved	Notes		保存しました
+Unsaved changes	Notes		未保存の変更
+words	Notes		語
+chars	Notes		文字
+notes	Notes		件のメモ
+Copied to clipboard	Notes		クリップボードにコピーしました
+Copied code block	Notes		コードブロックをコピーしました
+Moved to Trash	Notes		ゴミ箱へ移動しました
+Restored note	Notes		メモを復元しました
+Trash emptied	Notes		ゴミ箱を空にしました
+Exported HTML	Notes		HTMLを書き出しました
+Exported Markdown	Notes		Markdownを書き出しました
+Export failed	Notes		書き出しに失敗しました
+Page Setup updated	Notes		ページ設定を更新しました
+Printed	Notes		印刷完了
+pages	Notes		ページ
+Print failed	Notes		印刷に失敗しました
+Open Markdown File	Notes		Markdownファイルを開く
+Save failed	Notes		保存に失敗しました
+Failed to open note	Notes		メモを開けませんでした

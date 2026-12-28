@@ -1,0 +1,83 @@
+1	fr	application/x-vnd.RenkuOS-Notes	0
+File	Notes		Fichier
+Edit	Notes		Édition
+Format	Notes		Format
+View	Notes		Affichage
+New Note	Notes		Nouvelle note
+New Folder…	Notes		Nouveau dossier…
+Open…	Notes		Ouvrir…
+Open Recent	Notes		Récemment ouverts
+No Recent Notes	Notes		Aucune note récente
+Clear Recent	Notes		Effacer l’historique
+Save	Notes		Enregistrer
+Export as HTML…	Notes		Exporter en HTML…
+Export as Markdown…	Notes		Exporter en Markdown…
+Page Setup…	Notes		Mise en page…
+Print…	Notes		Imprimer…
+Move to Trash	Notes		Placer dans la corbeille
+Restore Note	Notes		Restaurer la note
+Empty Trash	Notes		Vider la corbeille
+Quit	Notes		Quitter
+Undo	Notes		Annuler
+Redo	Notes		Rétablir
+Copy Note	Notes		Copier la note
+Paste	Notes		Coller
+Search Notes…	Notes		Rechercher…
+Pin Note	Notes		Épingler la note
+Unpin Note	Notes		Désépingler la note
+Bold	Notes		Gras
+Italic	Notes		Italique
+Inline Code	Notes		Code en ligne
+Heading	Notes		Titre
+Checklist	Notes		Liste de tâches
+Bullet List	Notes		Liste à puces
+Code Block	Notes		Bloc de code
+Edit Mode	Notes		Mode édition
+Split Mode	Notes		Mode partagé
+Preview Mode	Notes		Mode aperçu
+Show Sidebar	Notes		Afficher la barre latérale
+Edit	Notes		Édition
+Split	Notes		Partagé
+Preview	Notes		Aperçu
+LIBRARY	Notes		BIBLIOTHÈQUE
+All Notes	Notes		Toutes les notes
+Pinned	Notes		Épinglées
+Trash	Notes		Corbeille
+FOLDERS	Notes		DOSSIERS
+TAGS	Notes		ÉTIQUETTES
+New	Notes		Nouveau
+Search (Alt+F)…	Notes		Rechercher (Alt+F)…
+No notes yet	Notes		Aucune note
+Create your first note with Alt+N	Notes		Créez une note avec Alt+N
+Select a note or press Alt+N	Notes		Sélectionnez une note ou appuyez sur Alt+N
+This note is in Trash	Notes		Cette note est dans la corbeille
+Restore	Notes		Restaurer
+Copy	Notes		Copier
+Pin	Notes		Épingler
+PinnedBadge	Notes		Épinglée
+Cancel	Notes		Annuler
+Create	Notes		Créer
+Create Folder	Notes		Créer un dossier
+Enter a name for the new folder	Notes		Entrez un nom pour le nouveau dossier
+Folder name…	Notes		Nom du dossier…
+Invalid folder name	Notes		Nom de dossier invalide
+Saved	Notes		Enregistré
+Unsaved changes	Notes		Modifications non enregistrées
+words	Notes		mots
+chars	Notes		car.
+notes	Notes		notes
+Copied to clipboard	Notes		Copié dans le presse-papiers
+Copied code block	Notes		Bloc de code copié
+Moved to Trash	Notes		Déplacée dans la corbeille
+Restored note	Notes		Note restaurée
+Trash emptied	Notes		Corbeille vidée
+Exported HTML	Notes		HTML exporté
+Exported Markdown	Notes		Markdown exporté
+Export failed	Notes		Échec de l’exportation
+Page Setup updated	Notes		Mise en page enregistrée
+Printed	Notes		Imprimé
+pages	Notes		pages
+Print failed	Notes		Échec de l’impression
+Open Markdown File	Notes		Ouvrir un fichier Markdown
+Save failed	Notes		Échec de l’enregistrement
+Failed to open note	Notes		Impossible d’ouvrir la note

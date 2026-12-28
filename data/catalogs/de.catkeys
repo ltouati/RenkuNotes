@@ -1,0 +1,83 @@
+1	de	application/x-vnd.RenkuOS-Notes	0
+File	Notes		Datei
+Edit	Notes		Bearbeiten
+Format	Notes		Format
+View	Notes		Ansicht
+New Note	Notes		Neue Notiz
+New Folder…	Notes		Neuer Ordner…
+Open…	Notes		Öffnen…
+Open Recent	Notes		Zuletzt geöffnet
+No Recent Notes	Notes		Keine letzten Notizen
+Clear Recent	Notes		Liste leeren
+Save	Notes		Speichern
+Export as HTML…	Notes		Als HTML exportieren…
+Export as Markdown…	Notes		Als Markdown exportieren…
+Page Setup…	Notes		Seiteneinrichtung…
+Print…	Notes		Drucken…
+Move to Trash	Notes		In den Papierkorb
+Restore Note	Notes		Notiz wiederherstellen
+Empty Trash	Notes		Papierkorb leeren
+Quit	Notes		Beenden
+Undo	Notes		Rückgängig
+Redo	Notes		Wiederholen
+Copy Note	Notes		Notiz kopieren
+Paste	Notes		Einfügen
+Search Notes…	Notes		Notizen suchen…
+Pin Note	Notes		Notiz anheften
+Unpin Note	Notes		Notiz lösen
+Bold	Notes		Fett
+Italic	Notes		Kursiv
+Inline Code	Notes		Inline-Code
+Heading	Notes		Überschrift
+Checklist	Notes		Checkliste
+Bullet List	Notes		Aufzählung
+Code Block	Notes		Codeblock
+Edit Mode	Notes		Bearbeitungsmodus
+Split Mode	Notes		Geteilte Ansicht
+Preview Mode	Notes		Vorschaumodus
+Show Sidebar	Notes		Seitenleiste anzeigen
+Edit	Notes		Text
+Split	Notes		Geteilt
+Preview	Notes		Vorschau
+LIBRARY	Notes		BIBLIOTHEK
+All Notes	Notes		Alle Notizen
+Pinned	Notes		Angeheftet
+Trash	Notes		Papierkorb
+FOLDERS	Notes		ORDNER
+TAGS	Notes		SCHLAGWÖRTER
+New	Notes		Neu
+Search (Alt+F)…	Notes		Suchen (Alt+F)…
+No notes yet	Notes		Noch keine Notizen
+Create your first note with Alt+N	Notes		Erste Notiz mit Alt+N erstellen
+Select a note or press Alt+N	Notes		Notiz wählen oder Alt+N drücken
+This note is in Trash	Notes		Diese Notiz liegt im Papierkorb
+Restore	Notes		Wiederherstellen
+Copy	Notes		Kopieren
+Pin	Notes		Anheften
+PinnedBadge	Notes		Angeheftet
+Cancel	Notes		Abbrechen
+Create	Notes		Erstellen
+Create Folder	Notes		Ordner erstellen
+Enter a name for the new folder	Notes		Namen für den neuen Ordner eingeben
+Folder name…	Notes		Ordnername…
+Invalid folder name	Notes		Ungültiger Ordnername
+Saved	Notes		Gespeichert
+Unsaved changes	Notes		Ungespeicherte Änderungen
+words	Notes		Wörter
+chars	Notes		Zeichen
+notes	Notes		Notizen
+Copied to clipboard	Notes		In Zwischenablage kopiert
+Copied code block	Notes		Codeblock kopiert
+Moved to Trash	Notes		In Papierkorb verschoben
+Restored note	Notes		Notiz wiederhergestellt
+Trash emptied	Notes		Papierkorb geleert
+Exported HTML	Notes		HTML exportiert
+Exported Markdown	Notes		Markdown exportiert
+Export failed	Notes		Export fehlgeschlagen
+Page Setup updated	Notes		Seiteneinrichtung gespeichert
+Printed	Notes		Gedruckt
+pages	Notes		Seiten
+Print failed	Notes		Drucken fehlgeschlagen
+Open Markdown File	Notes		Markdown-Datei öffnen
+Save failed	Notes		Speichern fehlgeschlagen
+Failed to open note	Notes		Notiz konnte nicht geöffnet werden

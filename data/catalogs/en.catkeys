@@ -1,0 +1,83 @@
+1	en	application/x-vnd.RenkuOS-Notes	0
+File	Notes		File
+Edit	Notes		Edit
+Format	Notes		Format
+View	Notes		View
+New Note	Notes		New Note
+New Folder…	Notes		New Folder…
+Open…	Notes		Open…
+Open Recent	Notes		Open Recent
+No Recent Notes	Notes		No Recent Notes
+Clear Recent	Notes		Clear Recent
+Save	Notes		Save
+Export as HTML…	Notes		Export as HTML…
+Export as Markdown…	Notes		Export as Markdown…
+Page Setup…	Notes		Page Setup…
+Print…	Notes		Print…
+Move to Trash	Notes		Move to Trash
+Restore Note	Notes		Restore Note
+Empty Trash	Notes		Empty Trash
+Quit	Notes		Quit
+Undo	Notes		Undo
+Redo	Notes		Redo
+Copy Note	Notes		Copy Note
+Paste	Notes		Paste
+Search Notes…	Notes		Search Notes…
+Pin Note	Notes		Pin Note
+Unpin Note	Notes		Unpin Note
+Bold	Notes		Bold
+Italic	Notes		Italic
+Inline Code	Notes		Inline Code
+Heading	Notes		Heading
+Checklist	Notes		Checklist
+Bullet List	Notes		Bullet List
+Code Block	Notes		Code Block
+Edit Mode	Notes		Edit Mode
+Split Mode	Notes		Split Mode
+Preview Mode	Notes		Preview Mode
+Show Sidebar	Notes		Show Sidebar
+Edit	Notes		Edit
+Split	Notes		Split
+Preview	Notes		Preview
+LIBRARY	Notes		LIBRARY
+All Notes	Notes		All Notes
+Pinned	Notes		Pinned
+Trash	Notes		Trash
+FOLDERS	Notes		FOLDERS
+TAGS	Notes		TAGS
+New	Notes		New
+Search (Alt+F)…	Notes		Search (Alt+F)…
+No notes yet	Notes		No notes yet
+Create your first note with Alt+N	Notes		Create your first note with Alt+N
+Select a note or press Alt+N	Notes		Select a note or press Alt+N
+This note is in Trash	Notes		This note is in Trash
+Restore	Notes		Restore
+Copy	Notes		Copy
+Pin	Notes		Pin
+PinnedBadge	Notes		Pinned
+Cancel	Notes		Cancel
+Create	Notes		Create
+Create Folder	Notes		Create Folder
+Enter a name for the new folder	Notes		Enter a name for the new folder
+Folder name…	Notes		Folder name…
+Invalid folder name	Notes		Invalid folder name
+Saved	Notes		Saved
+Unsaved changes	Notes		Unsaved changes
+words	Notes		words
+chars	Notes		chars
+notes	Notes		notes
+Copied to clipboard	Notes		Copied to clipboard
+Copied code block	Notes		Copied code block
+Moved to Trash	Notes		Moved to Trash
+Restored note	Notes		Restored note
+Trash emptied	Notes		Trash emptied
+Exported HTML	Notes		Exported HTML
+Exported Markdown	Notes		Exported Markdown
+Export failed	Notes		Export failed
+Page Setup updated	Notes		Page Setup updated
+Printed	Notes		Printed
+pages	Notes		pages
+Print failed	Notes		Print failed
+Open Markdown File	Notes		Open Markdown File
+Save failed	Notes		Save failed
+Failed to open note	Notes		Failed to open note

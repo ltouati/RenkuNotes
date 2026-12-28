@@ -1,0 +1,30 @@
+name			renku_notes
+version			@VERSION@-1
+architecture	x86_64
+summary			"Native Markdown and BFS-indexed Notes application for RenkuOS"
+description		"Notes is a native GPUI Markdown notes application for RenkuOS featuring plain .md file storage in ~/Notes with Haiku BFS attributes for Spotlight indexing, 3-pane folders/tags/notes layout, Edit/Split/Preview modes with interactive checklists and code-block copy, recoverable Trash, HTML/Markdown export, native Haiku printing, and 5-locale .catkeys localization."
+packager		"RenkuOS Contributors <contributors@renkuos.org>"
+vendor			"RenkuOS"
+licenses {
+	"MIT"
+}
+copyrights {
+	"2026 RenkuOS Contributors"
+}
+provides {
+	renku_notes = @VERSION@
+	app:renkunotes = @VERSION@
+	cmd:renku_notes = @VERSION@
+}
+requires {
+	haiku
+}
+post-install-scripts {
+	boot/post-install/renku_notes_post_install.sh
+}
+urls {
+	"https://github.com/ltouati/RenkuNotes"
+}
+source-urls {
+	"https://github.com/ltouati/RenkuNotes"
+}

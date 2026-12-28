@@ -1,0 +1,83 @@
+1	es	application/x-vnd.RenkuOS-Notes	0
+File	Notes		Archivo
+Edit	Notes		Editar
+Format	Notes		Formato
+View	Notes		Ver
+New Note	Notes		Nueva nota
+New Folder…	Notes		Nueva carpeta…
+Open…	Notes		Abrir…
+Open Recent	Notes		Abrir recientes
+No Recent Notes	Notes		Sin notas recientes
+Clear Recent	Notes		Borrar recientes
+Save	Notes		Guardar
+Export as HTML…	Notes		Exportar como HTML…
+Export as Markdown…	Notes		Exportar como Markdown…
+Page Setup…	Notes		Configurar página…
+Print…	Notes		Imprimir…
+Move to Trash	Notes		Mover a la papelera
+Restore Note	Notes		Restaurar nota
+Empty Trash	Notes		Vaciar papelera
+Quit	Notes		Salir
+Undo	Notes		Deshacer
+Redo	Notes		Rehacer
+Copy Note	Notes		Copiar nota
+Paste	Notes		Pegar
+Search Notes…	Notes		Buscar notas…
+Pin Note	Notes		Fijar nota
+Unpin Note	Notes		Desfijar nota
+Bold	Notes		Negrita
+Italic	Notes		Cursiva
+Inline Code	Notes		Código en línea
+Heading	Notes		Encabezado
+Checklist	Notes		Lista de tareas
+Bullet List	Notes		Lista con viñetas
+Code Block	Notes		Bloque de código
+Edit Mode	Notes		Modo edición
+Split Mode	Notes		Modo dividido
+Preview Mode	Notes		Modo vista previa
+Show Sidebar	Notes		Mostrar barra lateral
+Edit	Notes		Editar
+Split	Notes		Dividido
+Preview	Notes		Vista
+LIBRARY	Notes		BIBLIOTECA
+All Notes	Notes		Todas las notas
+Pinned	Notes		Fijadas
+Trash	Notes		Papelera
+FOLDERS	Notes		CARPETAS
+TAGS	Notes		ETIQUETAS
+New	Notes		Nueva
+Search (Alt+F)…	Notes		Buscar (Alt+F)…
+No notes yet	Notes		Aún no hay notas
+Create your first note with Alt+N	Notes		Crea tu primera nota con Alt+N
+Select a note or press Alt+N	Notes		Selecciona una nota o pulsa Alt+N
+This note is in Trash	Notes		Esta nota está en la papelera
+Restore	Notes		Restaurar
+Copy	Notes		Copiar
+Pin	Notes		Fijar
+PinnedBadge	Notes		Fijada
+Cancel	Notes		Cancelar
+Create	Notes		Crear
+Create Folder	Notes		Crear carpeta
+Enter a name for the new folder	Notes		Introduce un nombre para la carpeta
+Folder name…	Notes		Nombre de carpeta…
+Invalid folder name	Notes		Nombre de carpeta no válido
+Saved	Notes		Guardado
+Unsaved changes	Notes		Cambios sin guardar
+words	Notes		palabras
+chars	Notes		car.
+notes	Notes		notas
+Copied to clipboard	Notes		Copiado al portapapeles
+Copied code block	Notes		Bloque de código copiado
+Moved to Trash	Notes		Movida a la papelera
+Restored note	Notes		Nota restaurada
+Trash emptied	Notes		Papelera vaciada
+Exported HTML	Notes		HTML exportado
+Exported Markdown	Notes		Markdown exportado
+Export failed	Notes		Error al exportar
+Page Setup updated	Notes		Configuración guardada
+Printed	Notes		Impreso
+pages	Notes		páginas
+Print failed	Notes		Error al imprimir
+Open Markdown File	Notes		Abrir archivo Markdown
+Save failed	Notes		Error al guardar
+Failed to open note	Notes		No se pudo abrir la nota
