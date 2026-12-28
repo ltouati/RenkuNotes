@@ -80,3 +80,10 @@ Print failed	Notes		Drucken fehlgeschlagen
 Open Markdown File	Notes		Markdown-Datei öffnen
 Save failed	Notes		Speichern fehlgeschlagen
 Failed to open note	Notes		Notiz konnte nicht geöffnet werden
+Cut	Notes		Ausschneiden
+Select All	Notes		Alles auswählen
+Copy as HTML	Notes		Als HTML kopieren
+Duplicate Note	Notes		Notiz duplizieren
+Duplicated note	Notes		Notiz dupliziert
+Copied HTML to clipboard	Notes		HTML in die Zwischenablage kopiert
+note	Notes		Notiz

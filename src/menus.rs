@@ -26,8 +26,13 @@ pub enum NotesCmd {
     Quit,
     Undo,
     Redo,
-    CopyAll,
+    Cut,
+    Copy,
+    CopyNote,
+    CopyAsHtml,
     Paste,
+    SelectAll,
+    DuplicateNote,
     FocusSearch,
     TogglePin,
     FormatBold,
@@ -55,6 +60,7 @@ pub struct NotesMenuState {
     pub trash_non_empty: bool,
     pub can_undo: bool,
     pub can_redo: bool,
+    pub has_selection: bool,
     pub view_mode: ViewMode,
     pub show_sidebar: bool,
     pub printing: bool,
@@ -181,10 +187,17 @@ pub fn build_notes_menus(
         ),
         (MenuItem::Separator, None, Vec::new()),
         (
-            MenuItem::action(catalog.tr("Copy Note"))
+            MenuItem::action(catalog.tr("Cut"))
+                .with_shortcut("Alt+X")
+                .with_enabled(editable && st.has_selection),
+            Some(NotesCmd::Cut),
+            Vec::new(),
+        ),
+        (
+            MenuItem::action(catalog.tr("Copy"))
                 .with_shortcut("Alt+C")
                 .with_enabled(st.has_note),
-            Some(NotesCmd::CopyAll),
+            Some(NotesCmd::Copy),
             Vec::new(),
         ),
         (
@@ -192,6 +205,20 @@ pub fn build_notes_menus(
                 .with_shortcut("Alt+V")
                 .with_enabled(editable),
             Some(NotesCmd::Paste),
+            Vec::new(),
+        ),
+        (
+            MenuItem::action(catalog.tr("Select All"))
+                .with_shortcut("Alt+A")
+                .with_enabled(editable),
+            Some(NotesCmd::SelectAll),
+            Vec::new(),
+        ),
+        (MenuItem::Separator, None, Vec::new()),
+        (
+            MenuItem::action(catalog.tr("Duplicate Note"))
+                .with_enabled(st.has_note && !st.note_in_trash && !st.note_external),
+            Some(NotesCmd::DuplicateNote),
             Vec::new(),
         ),
         (MenuItem::Separator, None, Vec::new()),
@@ -340,6 +367,7 @@ mod tests {
             trash_non_empty: true,
             can_undo: true,
             can_redo: false,
+            has_selection: true,
             view_mode: ViewMode::Split,
             show_sidebar: true,
             printing: false,

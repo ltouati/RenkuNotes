@@ -191,6 +191,93 @@ pub fn slugify_filename(title: &str) -> String {
     }
 }
 
+/// Strip ANSI CSI/OSC/DCS/APC/PM/SOS escape sequences and unsafe control/BiDi/Tag
+/// characters from multiline text while preserving `\n` (including blank lines) and `\t`.
+pub fn sanitize_multiline_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1B' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Some(']' | 'P' | '_' | '^' | 'X') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1B' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            }
+        }
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' || ch == '\t' || !is_unsafe_display_char(ch) {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Strip simple inline Markdown formatting markers (`**`, `__`, `` ` ``, `~~`,
+/// `[label](url)` -> `label`) in strict linear $O(N)$ time for note list snippets/titles.
+pub fn strip_inline_markdown(input: &str) -> String {
+    const LOOKAHEAD: usize = 2048;
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    let mut no_more_link = false;
+    while i < bytes.len() {
+        if input[i..].starts_with("**") || input[i..].starts_with("__") || input[i..].starts_with("~~") {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'`' || bytes[i] == b'*' {
+            i += 1;
+            continue;
+        }
+        if !no_more_link && bytes[i] == b'[' {
+            let mut tail_end = (i + 1 + LOOKAHEAD).min(input.len());
+            while tail_end > i + 1 && !input.is_char_boundary(tail_end) {
+                tail_end -= 1;
+            }
+            let tail = &input[i + 1..tail_end];
+            if let Some(mid) = tail.find("](") {
+                let label = &tail[..mid];
+                if !label.contains('[') && !label.contains(']') {
+                    let after_mid = &tail[mid + 2..];
+                    if let Some(close) = after_mid.find(')') {
+                        out.push_str(label);
+                        i += mid + close + 4;
+                        continue;
+                    }
+                }
+            } else if tail_end == input.len() {
+                no_more_link = true;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Derive `(title, snippet, word_count)` from Markdown note content.
 pub fn extract_title_and_snippet(content: &str, fallback_stem: &str) -> (String, String, usize) {
     let word_count = content.split_whitespace().count();
@@ -230,9 +317,11 @@ pub fn extract_title_and_snippet(content: &str, fallback_stem: &str) -> (String,
             continue;
         }
         if title.is_empty() {
-            title = safe.chars().take(80).collect();
+            let prose_title = strip_inline_markdown(&safe);
+            title = prose_title.chars().take(80).collect();
         } else if snippet.is_empty() {
-            snippet = safe.chars().take(120).collect();
+            let prose = strip_inline_markdown(&safe);
+            snippet = prose.chars().take(120).collect();
             break;
         }
     }
@@ -368,8 +457,15 @@ let fake = \"#not_a_tag\";
 
     #[test]
     fn preserves_bold_title_skips_inline_code_tags_and_matches_unicode_search() {
-        let (title, _, _) = extract_title_and_snippet("**Important** note\n\nBody", "fb");
-        assert_eq!(title, "**Important** note");
+        let (title, snippet, _) = extract_title_and_snippet(
+            "# Title\n\nWrite in **clean** `Markdown` with [links](https://renkuos.org)",
+            "fb",
+        );
+        assert_eq!(title, "Title");
+        assert_eq!(snippet, "Write in clean Markdown with links");
+
+        let (title2, _, _) = extract_title_and_snippet("**Important** note\n\nBody", "fb");
+        assert_eq!(title2, "Important note");
 
         let tags = extract_inline_tags("Use `#not_a_tag` here, real #renku here");
         assert_eq!(tags, vec!["renku"]);
@@ -388,5 +484,21 @@ let fake = \"#not_a_tag\";
         };
         assert!(meta.matches_filter(&FolderFilter::AllNotes, "café"));
         assert!(meta.matches_filter(&FolderFilter::AllNotes, "übersicht"));
+
+        // Linear-time strip_inline_markdown on adversarial `[` and `[a](b` inputs + nested `]`
+        let evil1 = "[".repeat(128 * 1024);
+        assert_eq!(strip_inline_markdown(&evil1).len(), evil1.len());
+        let evil2 = "[a](b".repeat(32 * 1024);
+        assert_eq!(strip_inline_markdown(&evil2).len(), evil2.len());
+        assert_eq!(
+            strip_inline_markdown("[v1] notes [link](https://renkuos.org)"),
+            "[v1] notes link"
+        );
+
+        // Multiline sanitizer strips full CSI/OSC/BiDi while preserving blank lines and tabs
+        assert_eq!(
+            sanitize_multiline_text("\n\t\x1B[31mred\x1B[0m\n\x1B]52;c;evil\x07\u{202E}ok\n"),
+            "\n\tred\nok\n"
+        );
     }
 }

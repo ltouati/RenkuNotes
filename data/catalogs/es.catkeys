@@ -80,3 +80,10 @@ Print failed	Notes		Error al imprimir
 Open Markdown File	Notes		Abrir archivo Markdown
 Save failed	Notes		Error al guardar
 Failed to open note	Notes		No se pudo abrir la nota
+Cut	Notes		Cortar
+Select All	Notes		Seleccionar todo
+Copy as HTML	Notes		Copiar como HTML
+Duplicate Note	Notes		Duplicar nota
+Duplicated note	Notes		Nota duplicada
+Copied HTML to clipboard	Notes		HTML copiado al portapapeles
+note	Notes		nota

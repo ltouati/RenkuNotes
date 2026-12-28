@@ -398,6 +398,9 @@ pub fn parse_inline(text: &str) -> Vec<MdSpan> {
 fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
+        if ch != '\n' && ch != '\t' && is_unsafe_display_char(ch) {
+            continue;
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -472,6 +475,48 @@ fn render_spans_html(spans: &[MdSpan]) -> String {
     out
 }
 
+/// Extract clean plain text for a single Preview Markdown block (used for
+/// Preview block selection, `Alt+C`, and right-click context menu Copy).
+pub fn block_plain_text(blk: &MdBlock) -> String {
+    let join_spans = |spans: &[MdSpan]| -> String {
+        let mut s = String::new();
+        for sp in spans {
+            match sp {
+                MdSpan::Text(t)
+                | MdSpan::Bold(t)
+                | MdSpan::Italic(t)
+                | MdSpan::Code(t)
+                | MdSpan::Strike(t)
+                | MdSpan::Tag(t) => s.push_str(t),
+                MdSpan::Link { label, url } => {
+                    s.push_str(label);
+                    if is_safe_html_url(url) {
+                        s.push_str(" (");
+                        s.push_str(url.trim());
+                        s.push(')');
+                    }
+                }
+            }
+        }
+        s
+    };
+    match blk {
+        MdBlock::Heading { spans, .. }
+        | MdBlock::Paragraph(spans)
+        | MdBlock::BulletItem(spans)
+        | MdBlock::Quote(spans) => join_spans(spans),
+        MdBlock::Checklist { checked, spans, .. } => {
+            let mark = if *checked { "[x] " } else { "[ ] " };
+            format!("{mark}{}", join_spans(spans))
+        }
+        MdBlock::OrderedItem { number, spans } => {
+            format!("{number}. {}", join_spans(spans))
+        }
+        MdBlock::CodeBlock { code, .. } => code.clone(),
+        MdBlock::Rule => "---".to_string(),
+    }
+}
+
 /// Export Markdown note to a clean, XSS-safe standalone HTML5 document with CSP.
 pub fn render_markdown_to_html(title: &str, content: &str) -> String {
     let blocks = parse_markdown(content);
@@ -531,7 +576,7 @@ pub fn render_markdown_to_html(title: &str, content: &str) -> String {
     let clean_title = sanitize_display_text(title);
     format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
-         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline';\">\n\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';\">\n\
          <title>{}</title>\n\
          <style>body{{font-family:system-ui,sans-serif;max-width:740px;margin:2rem auto;padding:0 1rem;line-height:1.6;color:#1c1e21}}\
          code{{background:#f0f2f5;padding:2px 5px;border-radius:4px}}pre{{background:#1e2028;color:#eceff4;padding:12px;border-radius:8px;overflow:auto}}\
@@ -607,5 +652,15 @@ mod tests {
         let t2 = toggle_checklist_line(&t1, 2).unwrap();
         assert_eq!(t2, "# Title\r\n- [x] One\r\n* [ ] Two\r\n\r\n");
         assert!(toggle_checklist_line(crlf, 99).is_none());
+
+        let blocks = parse_markdown(
+            "# Heading\n\nHello **world** `code` [safe](https://renkuos.org) [bad](javascript:evil)\n\n- [x] Done\n",
+        );
+        assert_eq!(block_plain_text(&blocks[0]), "Heading");
+        assert_eq!(
+            block_plain_text(&blocks[1]),
+            "Hello world code safe (https://renkuos.org) bad"
+        );
+        assert_eq!(block_plain_text(&blocks[2]), "[x] Done");
     }
 }

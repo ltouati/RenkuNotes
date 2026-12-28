@@ -80,3 +80,10 @@ Print failed	Notes		Échec de l’impression
 Open Markdown File	Notes		Ouvrir un fichier Markdown
 Save failed	Notes		Échec de l’enregistrement
 Failed to open note	Notes		Impossible d’ouvrir la note
+Cut	Notes		Couper
+Select All	Notes		Tout sélectionner
+Copy as HTML	Notes		Copier en HTML
+Duplicate Note	Notes		Dupliquer la note
+Duplicated note	Notes		Note dupliquée
+Copied HTML to clipboard	Notes		HTML copié dans le presse-papiers
+note	Notes		note

@@ -6,24 +6,28 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
-    ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
-    rgb, rgba,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
+    StatefulInteractiveElement, Styled, TextRun, Window, div, px, rgb, rgba,
 };
 use renku_kit::animation::{Motion, RenkuAnimateExt};
 use renku_kit::{
-    DialogAction, DialogSpec, HaikuTheme, MenuBarState, ScrollBarState, renku_dialog_modal_animated,
-    renku_menu_bar_backdrop, renku_menu_bar_height, renku_menu_bar_with_submenus,
+    DialogAction, DialogSpec, HaikuTheme, MenuBarState, MenuItem, ScrollBarState,
+    menu_dropdown_width, renku_dialog_modal_animated, renku_menu_bar_backdrop,
+    renku_menu_bar_height, renku_menu_bar_with_submenus, renku_popup_menu_items,
     renku_vertical_scrollbar, user_home_dir,
 };
-use renku_notes::editor::EditorBuffer;
+use renku_notes::editor::{EditorBuffer, VisualRow, wrap_line_visual_rows};
 use renku_notes::i18n::Catalog;
-use renku_notes::markdown::{MdBlock, MdSpan, parse_markdown, toggle_checklist_line};
+use renku_notes::markdown::{
+    MdBlock, MdSpan, block_plain_text, parse_markdown, render_markdown_to_html,
+    toggle_checklist_line,
+};
 use renku_notes::menus::{NotesCmd, NotesMenuState, build_notes_menus};
 use renku_notes::model::{
     FolderFilter, NoteMeta, extract_inline_tags, extract_title_and_snippet, format_epoch_short,
     is_unsafe_display_char, safe_ui_scale, sanitize_display_text, sanitize_folder_name,
-    slugify_filename,
+    sanitize_multiline_text, slugify_filename,
 };
 use renku_notes::print_doc::{MAX_PRINT_PAGES, PrintDocument};
 use renku_notes::recent::RecentNotes;
@@ -41,6 +45,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const AUTO_SAVE_DELAY_MS: u64 = 750;
 const MAX_CLIPBOARD_PASTE_BYTES: usize = 512 * 1024;
+const MAX_CLIPBOARD_HTML_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PREVIEW_SPANS_PER_BLOCK: usize = 256;
 const MAX_PREVIEW_CODE_LINES: usize = 200;
 
@@ -120,6 +125,20 @@ enum DragTarget {
     Preview,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextMenuTarget {
+    Editor,
+    Preview,
+    NoteCard,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ContextMenuState {
+    x: f32,
+    y: f32,
+    target: ContextMenuTarget,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct NotesPalette {
     bg: u32,
@@ -163,6 +182,7 @@ pub struct NotesView {
     recent_notes: RecentNotes,
     menu_bar: MenuBarState,
     open_submenu: Option<usize>,
+    context_menu: Option<ContextMenuState>,
     new_folder_dialog: Option<NewFolderDialog>,
     status_toast: Option<(String, Instant)>,
     sidebar_scroll: ScrollBarState,
@@ -170,11 +190,22 @@ pub struct NotesView {
     editor_scroll: ScrollBarState,
     preview_scroll: ScrollBarState,
     active_drag: Option<(DragTarget, f32)>,
+    editor_selecting: bool,
+    editor_visual_rows: Vec<VisualRow>,
+    editor_visual_rev: u64,
+    editor_visual_cols: usize,
+    editor_visible_shapes: Vec<(VisualRow, ShapedLine)>,
+    editor_text_origin_x: f32,
+    editor_body_origin_y: f32,
+    editor_row_h: f32,
+    pending_scroll_to_cursor: bool,
+    selected_preview_block: Option<usize>,
     save_seq: u64,
     note_gen: u64,
     saving_in_flight: usize,
     cached_preview_rev: u64,
-    cached_preview_blocks: Vec<MdBlock>,
+    cached_preview_blocks: Arc<Vec<MdBlock>>,
+    cached_word_counts: (Option<u64>, usize, usize),
     io_tx: mpsc::Sender<VaultJob>,
     print_settings: Option<Vec<u8>>,
     printing: bool,
@@ -229,6 +260,7 @@ impl NotesView {
             recent_notes,
             menu_bar: MenuBarState::new(Vec::new()),
             open_submenu: None,
+            context_menu: None,
             new_folder_dialog: None,
             status_toast: None,
             sidebar_scroll: ScrollBarState::new(),
@@ -236,11 +268,22 @@ impl NotesView {
             editor_scroll: ScrollBarState::new(),
             preview_scroll: ScrollBarState::new(),
             active_drag: None,
+            editor_selecting: false,
+            editor_visual_rows: Vec::new(),
+            editor_visual_rev: 0,
+            editor_visual_cols: 0,
+            editor_visible_shapes: Vec::new(),
+            editor_text_origin_x: 0.0,
+            editor_body_origin_y: 0.0,
+            editor_row_h: 22.0,
+            pending_scroll_to_cursor: false,
+            selected_preview_block: None,
             save_seq: 0,
             note_gen: 1,
             saving_in_flight: 0,
             cached_preview_rev: 0,
-            cached_preview_blocks: Vec::new(),
+            cached_preview_blocks: Arc::new(Vec::new()),
+            cached_word_counts: (None, 0, 0),
             io_tx: spawn_vault_worker(),
             print_settings: None,
             printing: false,
@@ -583,6 +626,14 @@ impl NotesView {
         }
     }
 
+    fn clear_transient_state(&mut self) {
+        self.context_menu = None;
+        self.editor_selecting = false;
+        self.selected_preview_block = None;
+        self.editor_visible_shapes.clear();
+        self.pending_scroll_to_cursor = false;
+    }
+
     fn open_note_meta(&mut self, meta: NoteMeta, cx: &mut Context<Self>) {
         if let Err(e) = self.flush_active_save_sync() {
             self.set_toast_auto_clear(format!("{}: {e}", self.catalog.tr("Save failed")), cx);
@@ -596,6 +647,7 @@ impl NotesView {
                 self.save_seq = self.save_seq.wrapping_add(1);
                 self.editor.load(&content);
                 self.active_note = Some(meta);
+                self.clear_transient_state();
                 self.editor_scroll.offset = 0;
                 self.preview_scroll.offset = 0;
                 self.search_focused = false;
@@ -627,6 +679,7 @@ impl NotesView {
                 self.save_seq = self.save_seq.wrapping_add(1);
                 self.editor.load(&content);
                 self.active_note = Some(meta);
+                self.clear_transient_state();
                 self.editor_scroll.offset = 0;
                 self.preview_scroll.offset = 0;
                 self.search_focused = false;
@@ -770,6 +823,7 @@ impl NotesView {
                 self.save_seq = self.save_seq.wrapping_add(1);
                 self.active_note = None;
                 self.editor.load("");
+                self.clear_transient_state();
                 self.reload_vault_sync();
                 if let Some(next) = self.filtered_notes().into_iter().next() {
                     self.open_note_meta(next, cx);
@@ -806,6 +860,7 @@ impl NotesView {
                 self.note_gen = self.note_gen.wrapping_add(1);
                 self.active_note = None;
                 self.editor.load("");
+                self.clear_transient_state();
             }
             self.reload_vault_async(cx);
             self.set_toast_auto_clear(self.catalog.tr("Trash emptied").to_string(), cx);
@@ -1014,12 +1069,72 @@ impl NotesView {
     }
 
     fn ensure_cursor_visible(&mut self) {
-        self.editor_scroll.ensure_visible(self.editor.cursor_line);
+        self.pending_scroll_to_cursor = true;
+    }
+
+    fn cursor_visual_row_index(&self) -> Option<usize> {
+        let mut fallback = None;
+        for (i, vr) in self.editor_visual_rows.iter().enumerate() {
+            if vr.line_idx == self.editor.cursor_line {
+                fallback = Some(i);
+                if self.editor.cursor_col >= vr.start_char && self.editor.cursor_col <= vr.end_char
+                {
+                    let is_last_of_line = self
+                        .editor_visual_rows
+                        .get(i + 1)
+                        .is_none_or(|nxt| nxt.line_idx != vr.line_idx);
+                    if self.editor.cursor_col < vr.end_char || is_last_of_line {
+                        return Some(i);
+                    }
+                }
+            }
+        }
+        fallback
+    }
+
+    fn duplicate_active_note(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = self.flush_active_save_sync() {
+            self.set_toast_auto_clear(format!("{}: {e}", self.catalog.tr("Save failed")), cx);
+            return;
+        }
+        let Some(note) = self.active_note.clone() else {
+            return;
+        };
+        if note.in_trash || note.external {
+            return;
+        }
+        let folder_opt = (!note.folder.is_empty()).then_some(note.folder.as_str());
+        let content = self.editor.text();
+        match create_note(&self.vault_dir, folder_opt, &content) {
+            Ok(path) => {
+                self.reload_vault_sync();
+                self.select_note_by_path(&path, cx);
+                self.set_toast_auto_clear(self.catalog.tr("Duplicated note").to_string(), cx);
+            }
+            Err(e) => {
+                self.set_toast_auto_clear(format!("{}: {e}", self.catalog.tr("Save failed")), cx);
+            }
+        }
+    }
+
+    fn open_context_menu(&mut self, pos_x: f32, pos_y: f32, target: ContextMenuTarget) {
+        if !pos_x.is_finite() || !pos_y.is_finite() {
+            return;
+        }
+        self.menu_bar.close();
+        self.open_submenu = None;
+        self.editor_selecting = false;
+        self.context_menu = Some(ContextMenuState {
+            x: pos_x,
+            y: pos_y,
+            target,
+        });
     }
 
     fn dispatch_cmd(&mut self, cmd: NotesCmd, window: &mut Window, cx: &mut Context<Self>) {
         self.menu_bar.close();
         self.open_submenu = None;
+        self.context_menu = None;
         match cmd {
             NotesCmd::NewNote => self.create_new_note(cx),
             NotesCmd::NewFolder => {
@@ -1067,20 +1182,81 @@ impl NotesView {
             }
             NotesCmd::Undo => {
                 if self.active_is_editable() && self.editor.undo() {
+                    self.selected_preview_block = None;
                     self.ensure_cursor_visible();
                     self.schedule_autosave(cx);
                 }
             }
             NotesCmd::Redo => {
                 if self.active_is_editable() && self.editor.redo() {
+                    self.selected_preview_block = None;
                     self.ensure_cursor_visible();
                     self.schedule_autosave(cx);
                 }
             }
-            NotesCmd::CopyAll => {
+            NotesCmd::Cut => {
+                if self.active_is_editable()
+                    && let Some(cut_txt) = self.editor.cut_selection()
+                {
+                    let safe_cut = sanitize_multiline_text(&cut_txt);
+                    cx.write_to_clipboard(ClipboardItem::new_string(safe_cut));
+                    self.selected_preview_block = None;
+                    self.ensure_cursor_visible();
+                    self.schedule_autosave(cx);
+                    self.set_toast_auto_clear(
+                        self.catalog.tr("Copied to clipboard").to_string(),
+                        cx,
+                    );
+                }
+            }
+            NotesCmd::Copy => {
                 if self.active_note.is_some() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(self.editor.text()));
-                    self.set_toast(self.catalog.tr("Copied to clipboard").to_string());
+                    let payload = if self.view_mode != ViewMode::Preview
+                        && let Some(sel) = self.editor.selected_text()
+                    {
+                        sel
+                    } else if let Some(idx) = self.selected_preview_block {
+                        self.ensure_preview_blocks_cached();
+                        self.cached_preview_blocks
+                            .get(idx)
+                            .map(block_plain_text)
+                            .unwrap_or_else(|| self.editor.text())
+                    } else {
+                        self.editor.text()
+                    };
+                    let safe_payload = sanitize_multiline_text(&payload);
+                    cx.write_to_clipboard(ClipboardItem::new_string(safe_payload));
+                    self.set_toast_auto_clear(
+                        self.catalog.tr("Copied to clipboard").to_string(),
+                        cx,
+                    );
+                }
+            }
+            NotesCmd::CopyNote => {
+                if self.active_note.is_some() {
+                    let safe_note = sanitize_multiline_text(&self.editor.text());
+                    cx.write_to_clipboard(ClipboardItem::new_string(safe_note));
+                    self.set_toast_auto_clear(
+                        self.catalog.tr("Copied to clipboard").to_string(),
+                        cx,
+                    );
+                }
+            }
+            NotesCmd::CopyAsHtml => {
+                if let Some(note) = &self.active_note {
+                    let html = render_markdown_to_html(&note.title, &self.editor.text());
+                    if html.len() <= MAX_CLIPBOARD_HTML_BYTES {
+                        cx.write_to_clipboard(ClipboardItem::new_string(html));
+                        self.set_toast_auto_clear(
+                            self.catalog.tr("Copied HTML to clipboard").to_string(),
+                            cx,
+                        );
+                    } else {
+                        self.set_toast_auto_clear(
+                            format!("{}: >4 MiB", self.catalog.tr("Export failed")),
+                            cx,
+                        );
+                    }
                 }
             }
             NotesCmd::Paste => {
@@ -1089,64 +1265,90 @@ impl NotesView {
                     && let Some(txt) = item.text()
                     && txt.len() <= MAX_CLIPBOARD_PASTE_BYTES
                 {
-                    let clean: String = txt
-                        .chars()
-                        .filter(|&c| c == '\n' || c == '\t' || !is_unsafe_display_char(c))
-                        .collect();
-                    self.editor.insert_str(&clean);
-                    self.ensure_cursor_visible();
-                    self.schedule_autosave(cx);
+                    let clean = sanitize_multiline_text(&txt);
+                    if self.editor.insert_str(&clean) {
+                        self.selected_preview_block = None;
+                        self.ensure_cursor_visible();
+                        self.schedule_autosave(cx);
+                    }
                 }
             }
+            NotesCmd::SelectAll => {
+                if self.active_is_editable() {
+                    if self.view_mode == ViewMode::Preview {
+                        self.clear_transient_state();
+                        self.view_mode = ViewMode::Edit;
+                    }
+                    self.selected_preview_block = None;
+                    self.editor.select_all();
+                }
+            }
+            NotesCmd::DuplicateNote => self.duplicate_active_note(cx),
             NotesCmd::FocusSearch => {
                 self.search_focused = true;
             }
             NotesCmd::TogglePin => self.toggle_active_pin(cx),
             NotesCmd::FormatBold => {
                 if self.active_is_editable() {
+                    self.selected_preview_block = None;
                     self.editor.insert_inline_format("**", "bold", "**");
+                    self.ensure_cursor_visible();
                     self.schedule_autosave(cx);
                 }
             }
             NotesCmd::FormatItalic => {
                 if self.active_is_editable() {
+                    self.selected_preview_block = None;
                     self.editor.insert_inline_format("*", "italic", "*");
+                    self.ensure_cursor_visible();
                     self.schedule_autosave(cx);
                 }
             }
             NotesCmd::FormatCode => {
                 if self.active_is_editable() {
+                    self.selected_preview_block = None;
                     self.editor.insert_inline_format("`", "code", "`");
+                    self.ensure_cursor_visible();
                     self.schedule_autosave(cx);
                 }
             }
             NotesCmd::FormatHeading => {
                 if self.active_is_editable() {
+                    self.selected_preview_block = None;
                     self.editor.toggle_line_prefix("## ");
+                    self.ensure_cursor_visible();
                     self.schedule_autosave(cx);
                 }
             }
             NotesCmd::FormatChecklist => {
                 if self.active_is_editable() {
+                    self.selected_preview_block = None;
                     self.editor.toggle_line_prefix("- [ ] ");
+                    self.ensure_cursor_visible();
                     self.schedule_autosave(cx);
                 }
             }
             NotesCmd::FormatBullet => {
                 if self.active_is_editable() {
+                    self.selected_preview_block = None;
                     self.editor.toggle_line_prefix("- ");
+                    self.ensure_cursor_visible();
                     self.schedule_autosave(cx);
                 }
             }
             NotesCmd::FormatCodeBlock => {
                 if self.active_is_editable() {
+                    self.selected_preview_block = None;
                     self.editor.insert_code_block();
                     self.ensure_cursor_visible();
                     self.schedule_autosave(cx);
                 }
             }
             NotesCmd::SetViewMode(mode) => {
-                self.view_mode = mode;
+                if self.view_mode != mode {
+                    self.clear_transient_state();
+                    self.view_mode = mode;
+                }
             }
             NotesCmd::ToggleSidebar => {
                 self.show_sidebar = !self.show_sidebar;
@@ -1194,8 +1396,12 @@ impl NotesView {
             return;
         }
 
-        // 2. Escape closes menus or blurs search
+        // 2. Escape closes context menu, menu bar, selection, or search
         if key == "escape" {
+            if self.context_menu.take().is_some() {
+                cx.notify();
+                return;
+            }
             if self.menu_bar.open_menu.is_some() {
                 self.menu_bar.close();
                 self.open_submenu = None;
@@ -1205,6 +1411,10 @@ impl NotesView {
                 } else {
                     self.search_focused = false;
                 }
+            } else if self.editor.has_selection() {
+                self.editor.clear_selection();
+            } else if self.selected_preview_block.is_some() {
+                self.selected_preview_block = None;
             }
             cx.notify();
             return;
@@ -1222,13 +1432,11 @@ impl NotesView {
                     "v" => {
                         if let Some(item) = cx.read_from_clipboard()
                             && let Some(txt) = item.text()
+                            && txt.len() <= MAX_CLIPBOARD_PASTE_BYTES
                         {
-                            for ch in txt.chars() {
-                                if !is_unsafe_display_char(ch)
-                                    && self.search_query.chars().count() < 80
-                                {
-                                    self.search_query.push(ch);
-                                }
+                            let remaining = 80usize.saturating_sub(self.search_query.chars().count());
+                            for ch in sanitize_display_text(&txt).chars().take(remaining) {
+                                self.search_query.push(ch);
                             }
                             self.list_scroll.offset = 0;
                             cx.notify();
@@ -1292,8 +1500,10 @@ impl NotesView {
                 ("z", false) => Some(NotesCmd::Undo),
                 ("y", false) => Some(NotesCmd::Redo),
                 ("z", true) => Some(NotesCmd::Redo),
-                ("c", false) => Some(NotesCmd::CopyAll),
+                ("x", false) => Some(NotesCmd::Cut),
+                ("c", false) => Some(NotesCmd::Copy),
                 ("v", false) => Some(NotesCmd::Paste),
+                ("a", false) => Some(NotesCmd::SelectAll),
                 ("b", false) => Some(NotesCmd::FormatBold),
                 ("i", false) => Some(NotesCmd::FormatItalic),
                 ("k", false) => Some(NotesCmd::FormatCode),
@@ -1316,16 +1526,20 @@ impl NotesView {
             return;
         }
 
+        self.context_menu = None;
+        self.selected_preview_block = None;
+
         let mut modified = false;
+        let ext = mods.shift;
         match key {
-            "left" => self.editor.move_left(),
-            "right" => self.editor.move_right(),
-            "up" => self.editor.move_up(),
-            "down" => self.editor.move_down(),
-            "home" => self.editor.move_home(),
-            "end" => self.editor.move_end(),
-            "pageup" => self.editor.move_page(-12),
-            "pagedown" => self.editor.move_page(12),
+            "left" => self.editor.move_left_ext(ext),
+            "right" => self.editor.move_right_ext(ext),
+            "up" => self.editor.move_up_ext(ext),
+            "down" => self.editor.move_down_ext(ext),
+            "home" => self.editor.move_home_ext(ext),
+            "end" => self.editor.move_end_ext(ext),
+            "pageup" => self.editor.move_page_ext(-12, ext),
+            "pagedown" => self.editor.move_page_ext(12, ext),
             "enter" | "return" => {
                 self.editor.insert_newline_smart();
                 modified = true;
@@ -1348,8 +1562,7 @@ impl NotesView {
                         .chars()
                         .filter(|&c| !is_unsafe_display_char(c))
                         .collect();
-                    if !clean.is_empty() {
-                        self.editor.insert_str(&clean);
+                    if !clean.is_empty() && self.editor.insert_str(&clean) {
                         modified = true;
                     }
                 }
@@ -1370,29 +1583,78 @@ impl NotesView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((target, track_h)) = self.active_drag else {
-            return;
-        };
-        let y = f32::from(event.position.y);
-        if !y.is_finite() || track_h <= 1.0 {
+        if event.pressed_button != Some(MouseButton::Left) {
+            let mut changed = false;
+            if self.editor_selecting {
+                self.editor_selecting = false;
+                changed = true;
+            }
+            if self.active_drag.take().is_some() {
+                self.sidebar_scroll.end_drag();
+                self.list_scroll.end_drag();
+                self.editor_scroll.end_drag();
+                self.preview_scroll.end_drag();
+                changed = true;
+            }
+            if changed {
+                cx.notify();
+            }
             return;
         }
-        let sb = match target {
-            DragTarget::Sidebar => &mut self.sidebar_scroll,
-            DragTarget::List => &mut self.list_scroll,
-            DragTarget::Editor => &mut self.editor_scroll,
-            DragTarget::Preview => &mut self.preview_scroll,
-        };
-        sb.drag_to(y, track_h);
-        cx.notify();
+        if let Some((target, track_h)) = self.active_drag {
+            let y = f32::from(event.position.y);
+            if !y.is_finite() || track_h <= 1.0 {
+                return;
+            }
+            let sb = match target {
+                DragTarget::Sidebar => &mut self.sidebar_scroll,
+                DragTarget::List => &mut self.list_scroll,
+                DragTarget::Editor => {
+                    self.pending_scroll_to_cursor = false;
+                    &mut self.editor_scroll
+                }
+                DragTarget::Preview => &mut self.preview_scroll,
+            };
+            sb.drag_to(y, track_h);
+            cx.notify();
+            return;
+        }
+        if self.editor_selecting
+            && self.view_mode != ViewMode::Preview
+            && self.context_menu.is_none()
+            && self.new_folder_dialog.is_none()
+            && !self.editor_visible_shapes.is_empty()
+        {
+            let y = f32::from(event.position.y);
+            let x = f32::from(event.position.x);
+            if y.is_finite() && x.is_finite() && self.editor_row_h > 1.0 {
+                let rel_y = (y - self.editor_body_origin_y).max(0.0);
+                let row_idx = ((rel_y / self.editor_row_h).floor() as usize)
+                    .min(self.editor_visible_shapes.len() - 1);
+                let (ref vr, ref shaped) = self.editor_visible_shapes[row_idx];
+                let local_x = (x - self.editor_text_origin_x).max(0.0);
+                let byte_idx = shaped.closest_index_for_x(px(local_x));
+                let col = vr.col_for_display_byte(byte_idx);
+                self.editor.set_cursor_ext(vr.line_idx, col, true);
+                cx.notify();
+            }
+        }
     }
 
     fn on_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if self.editor_selecting {
+            self.editor_selecting = false;
+            changed = true;
+        }
         if self.active_drag.take().is_some() {
             self.sidebar_scroll.end_drag();
             self.list_scroll.end_drag();
             self.editor_scroll.end_drag();
             self.preview_scroll.end_drag();
+            changed = true;
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -1443,6 +1705,7 @@ impl Render for NotesView {
                 trash_non_empty: trash_count > 0,
                 can_undo: self.editor.can_undo(),
                 can_redo: self.editor.can_redo(),
+                has_selection: self.editor.has_selection(),
                 view_mode: self.view_mode,
                 show_sidebar: self.show_sidebar,
                 printing: self.printing,
@@ -1524,7 +1787,11 @@ impl Render for NotesView {
             self.render_sidebar(pal, s, sidebar_w, body_h, all_count, pinned_count, trash_count, cx)
         });
         let list_el = self.render_note_list(pal, s, list_w, body_h, &filtered, cx);
-        let workspace_el = self.render_workspace(pal, s, body_h, cx);
+        let workspace_x = sidebar_w + list_w;
+        let workspace_y = menu_bar_h + toolbar_h;
+        let workspace_w = (vp_w - workspace_x).max(240.0);
+        let workspace_el =
+            self.render_workspace(pal, s, workspace_x, workspace_y, workspace_w, body_h, window, cx);
         let status_bar_el = self.render_status_bar(pal, s, status_bar_h, filtered.len());
 
         let ent_bd = cx.entity().clone();
@@ -1535,6 +1802,7 @@ impl Render for NotesView {
                 cx.notify();
             });
         });
+        let context_menu_overlay = self.render_context_menu(vp_w, vp_h, cx);
         let dialog_overlay = self.render_new_folder_dialog(pal, s, cx);
 
         div()
@@ -1563,6 +1831,7 @@ impl Render for NotesView {
             )
             .child(status_bar_el)
             .children(backdrop)
+            .children(context_menu_overlay)
             .children(dialog_overlay)
     }
 }
@@ -1666,6 +1935,7 @@ impl NotesView {
                             .items_center()
                             .gap(px((4.0 * s).round()))
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_transient_state();
                                 this.create_new_note(cx);
                                 cx.notify();
                             }))
@@ -1693,6 +1963,8 @@ impl NotesView {
                             .cursor_text()
                             .text_xs()
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                this.editor_selecting = false;
                                 this.search_focused = true;
                                 cx.notify();
                             }))
@@ -1727,6 +1999,7 @@ impl NotesView {
                                         .cursor_pointer()
                                         .text_color(rgb(pal.muted))
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
                                             this.search_query.clear();
                                             this.list_scroll.offset = 0;
                                             cx.notify();
@@ -1792,6 +2065,7 @@ impl NotesView {
                                 .text_xs()
                                 .text_color(rgb(if is_pinned { pal.accent } else { pal.text }))
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    this.context_menu = None;
                                     this.toggle_active_pin(cx);
                                     cx.notify();
                                 }))
@@ -1849,7 +2123,10 @@ impl NotesView {
             .flex()
             .items_center()
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.view_mode = mode;
+                if this.view_mode != mode {
+                    this.clear_transient_state();
+                    this.view_mode = mode;
+                }
                 cx.notify();
             }))
             .child(label.to_string())
@@ -1941,6 +2218,7 @@ impl NotesView {
                             .text_xs()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_transient_state();
                                 this.search_focused = false;
                                 this.new_folder_dialog = Some(NewFolderDialog {
                                     name: String::new(),
@@ -1997,6 +2275,7 @@ impl NotesView {
                             .justify_between()
                             .gap(px((6.0 * s).round()))
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                this.clear_transient_state();
                                 this.filter = filter_clone.clone();
                                 this.list_scroll.offset = 0;
                                 cx.notify();
@@ -2105,8 +2384,10 @@ impl NotesView {
             for (idx, note) in filtered[start..end].iter().enumerate() {
                 let selected = active_path.as_ref().is_some_and(|p| p == &note.path);
                 let note_clone = note.clone();
+                let note_rclick = note.clone();
                 let date_str = format_epoch_short(note.modified_epoch);
-                let title_display = note.title.clone();
+                let title_display = truncate_ellipsis(&note.title, 28);
+                let snippet_display = truncate_ellipsis(&note.snippet, 30);
                 let is_note_pinned = note.pinned;
                 let folder_badge = if !note.folder.is_empty() {
                     Some(note.folder.clone())
@@ -2136,9 +2417,35 @@ impl NotesView {
                         .justify_between()
                         .overflow_hidden()
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
                             this.open_note_meta(note_clone.clone(), cx);
                             cx.notify();
                         }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if this
+                                    .active_note
+                                    .as_ref()
+                                    .is_none_or(|a| a.path != note_rclick.path)
+                                {
+                                    this.open_note_meta(note_rclick.clone(), cx);
+                                }
+                                if this
+                                    .active_note
+                                    .as_ref()
+                                    .is_some_and(|a| a.path == note_rclick.path)
+                                {
+                                    this.open_context_menu(
+                                        f32::from(ev.position.x),
+                                        f32::from(ev.position.y),
+                                        ContextMenuTarget::NoteCard,
+                                    );
+                                }
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             div()
                                 .w_full()
@@ -2175,10 +2482,10 @@ impl NotesView {
                                 .text_color(rgb(pal.muted))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
-                                .child(if note.snippet.is_empty() {
+                                .child(if snippet_display.is_empty() {
                                     " ".to_string()
                                 } else {
-                                    note.snippet.clone()
+                                    snippet_display
                                 }),
                         )
                         .child(
@@ -2244,11 +2551,16 @@ impl NotesView {
             .child(scrollbar)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_workspace(
         &mut self,
         pal: NotesPalette,
         s: f32,
+        workspace_x: f32,
+        workspace_y: f32,
+        workspace_w: f32,
         height: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let Some(note) = self.active_note.clone() else {
@@ -2310,9 +2622,25 @@ impl NotesView {
 
         let show_edit = matches!(self.view_mode, ViewMode::Edit | ViewMode::Split);
         let show_preview = matches!(self.view_mode, ViewMode::Preview | ViewMode::Split);
+        let edit_w = if show_preview {
+            (workspace_w / 2.0).floor()
+        } else {
+            workspace_w
+        };
 
         let edit_pane = show_edit.then(|| {
-            self.render_editor_pane(pal, s, pane_h, show_preview, !note.in_trash, cx)
+            self.render_editor_pane(
+                pal,
+                s,
+                workspace_x,
+                workspace_y + banner_h,
+                edit_w,
+                pane_h,
+                show_preview,
+                !note.in_trash,
+                window,
+                cx,
+            )
         });
         let preview_pane = show_preview.then(|| {
             self.render_preview_pane(pal, s, pane_h, !note.in_trash, cx)
@@ -2339,109 +2667,330 @@ impl NotesView {
             )
     }
 
+    fn ensure_editor_visual_rows(&mut self, wrap_cols: usize) {
+        if self.editor_visual_rev != self.editor.rev || self.editor_visual_cols != wrap_cols {
+            let mut rows = Vec::with_capacity(self.editor.lines.len());
+            for (li, line) in self.editor.lines.iter().enumerate() {
+                rows.extend(wrap_line_visual_rows(li, line, wrap_cols));
+            }
+            if rows.is_empty() {
+                rows.extend(wrap_line_visual_rows(0, "", wrap_cols));
+            }
+            self.editor_visual_rows = rows;
+            self.editor_visual_rev = self.editor.rev;
+            self.editor_visual_cols = wrap_cols;
+        }
+    }
+
+    fn fmt_chip(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        cmd: NotesCmd,
+        pal: NotesPalette,
+        s: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let bold = matches!(cmd, NotesCmd::FormatBold | NotesCmd::FormatHeading);
+        let italic = matches!(cmd, NotesCmd::FormatItalic);
+        div()
+            .id(id)
+            .h(px((22.0 * s).round()))
+            .px(px((7.0 * s).round()))
+            .rounded(px((4.0 * s).round()))
+            .bg(rgb(pal.surface))
+            .text_color(rgb(pal.text))
+            .when(bold, |d| d.font_weight(FontWeight::BOLD))
+            .when(italic, |d| d.italic())
+            .text_xs()
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(move |this, _, win, cx| {
+                this.search_focused = false;
+                this.dispatch_cmd(cmd.clone(), win, cx);
+            }))
+            .child(label)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_editor_pane(
         &mut self,
         pal: NotesPalette,
         s: f32,
+        pane_x: f32,
+        pane_y: f32,
+        pane_w: f32,
         height: f32,
         has_right_border: bool,
         editable: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let fmt_bar_h = if editable { (30.0 * s).round() } else { 0.0 };
+        let body_h = (height - fmt_bar_h).max(60.0);
         let line_h = (22.0 * s).round();
-        let pad_y = (12.0 * s).round();
-        let inner_h = (height - pad_y * 2.0).max(line_h);
-        let visible_lines = ((inner_h / line_h).floor() as usize).max(1);
+        let pad_x = (10.0 * s).round();
+        let pad_y = (10.0 * s).round();
+        let row_px = (8.0 * s).round();
+        let gutter_w = (28.0 * s).round();
+        let gap_x = (8.0 * s).round();
+        let sb_w = self.theme.metrics().scrollbar_breadth;
+        let text_area_w = (pane_w - sb_w - pad_x * 2.0 - row_px * 2.0 - gutter_w - gap_x).max(120.0);
+        let font_px = (12.0 * s).round();
+        let avg_char_w = (7.2 * s).max(7.0);
+        let wrap_cols = ((text_area_w / avg_char_w).floor() as usize).clamp(24, 160);
+
+        self.ensure_editor_visual_rows(wrap_cols);
+
+        let inner_h = (body_h - pad_y * 2.0).max(line_h);
+        let visible_rows = ((inner_h / line_h).floor() as usize).max(1);
         self.editor_scroll
-            .update_bounds(self.editor.lines.len(), visible_lines);
-        let start = self.editor_scroll.offset;
-        let end = (start + visible_lines + 1).min(self.editor.lines.len());
-
-        let mut line_els = Vec::new();
-        for (rel, line) in self.editor.lines[start..end].iter().enumerate() {
-            let line_idx = start + rel;
-            let is_cursor_line = editable && !self.search_focused && line_idx == self.editor.cursor_line;
-            let safe_line = sanitize_display_text(line);
-            let is_heading = is_atx_heading(&safe_line);
-
-            let line_content = if is_cursor_line {
-                let col = self.editor.cursor_col.min(line.chars().count());
-                let split_byte = line
-                    .char_indices()
-                    .nth(col)
-                    .map(|(b, _)| b)
-                    .unwrap_or(line.len());
-                // Sanitize before/after separately so tab-to-2-spaces never misaligns the caret!
-                let before = sanitize_display_text(&line[..split_byte]);
-                let after = sanitize_display_text(&line[split_byte..]);
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .child(before)
-                    .child(
-                        div()
-                            .w(px((2.0 * s).round().max(2.0)))
-                            .h(px((15.0 * s).round()))
-                            .bg(rgb(pal.accent))
-                            .flex_shrink_0(),
-                    )
-                    .child(after)
+            .update_bounds(self.editor_visual_rows.len(), visible_rows);
+        if self.pending_scroll_to_cursor {
+            self.pending_scroll_to_cursor = false;
+            if let Some(vrow_idx) = self.cursor_visual_row_index() {
+                self.editor_scroll.ensure_visible(vrow_idx);
             } else {
+                self.editor_scroll.ensure_visible(self.editor.cursor_line);
+            }
+        }
+        let start = self.editor_scroll.offset;
+        let end = (start + visible_rows + 1).min(self.editor_visual_rows.len());
+
+        let text_origin_x = pane_x + pad_x + row_px + gutter_w + gap_x;
+        let body_origin_y = pane_y + fmt_bar_h + pad_y;
+        self.editor_text_origin_x = text_origin_x;
+        self.editor_body_origin_y = body_origin_y;
+        self.editor_row_h = line_h;
+
+        let base_font = window.text_style().font();
+        let mut bold_font = base_font.clone();
+        bold_font.weight = FontWeight::SEMIBOLD;
+
+        let sel_range = self.editor.selection_range();
+        let sel_bg = if self.theme.is_dark() {
+            0xE89B3550
+        } else {
+            0xD982183C
+        };
+
+        let mut visible_shapes = Vec::with_capacity(end.saturating_sub(start));
+        let mut line_els = Vec::with_capacity(end.saturating_sub(start));
+
+        for (rel, vr) in self.editor_visual_rows[start..end].iter().enumerate() {
+            let vrow_idx = start + rel;
+            let line_idx = vr.line_idx;
+            let is_heading = self
+                .editor
+                .lines
+                .get(line_idx)
+                .is_some_and(|l| is_atx_heading(l));
+            let is_cursor_line = editable && !self.search_focused && line_idx == self.editor.cursor_line;
+
+            let is_last_of_line = self
+                .editor_visual_rows
+                .get(vrow_idx + 1)
+                .is_none_or(|nxt| nxt.line_idx != line_idx);
+            let show_caret = is_cursor_line
+                && self.editor.cursor_col >= vr.start_char
+                && (self.editor.cursor_col < vr.end_char
+                    || (self.editor.cursor_col == vr.end_char && is_last_of_line));
+
+            let fg = if is_heading { pal.accent } else { pal.text };
+            let run_font = if is_heading {
+                bold_font.clone()
+            } else {
+                base_font.clone()
+            };
+            let shaped = window.text_system().shape_line(
+                SharedString::from(vr.display_text.clone()),
+                px(font_px),
+                &[TextRun {
+                    len: vr.display_text.len(),
+                    font: run_font,
+                    color: rgb(fg).into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }],
+                None,
+            );
+
+            // Compute exact pixel selection highlight overlay behind unsplit text
+            let sel_overlay = sel_range.and_then(|((sl, sc), (el, ec))| {
+                if line_idx < sl || line_idx > el {
+                    return None;
+                }
+                let row_sel_start = if line_idx == sl {
+                    sc.max(vr.start_char)
+                } else {
+                    vr.start_char
+                };
+                let row_sel_end = if line_idx == el {
+                    ec.min(vr.end_char)
+                } else {
+                    vr.end_char
+                };
+                let crosses_newline = line_idx < el && is_last_of_line;
+                if row_sel_start > row_sel_end || (row_sel_start == row_sel_end && !crosses_newline)
+                {
+                    return None;
+                }
+                let x0 = f32::from(shaped.x_for_index(vr.display_byte_for_col(row_sel_start)));
+                let x1 = f32::from(shaped.x_for_index(vr.display_byte_for_col(row_sel_end)))
+                    + if crosses_newline { (6.0 * s).round() } else { 0.0 };
+                let w = (x1 - x0).max(2.0);
+                Some(
+                    div()
+                        .absolute()
+                        .top(px((2.0 * s).round()))
+                        .bottom(px((2.0 * s).round()))
+                        .left(px(x0))
+                        .w(px(w))
+                        .rounded(px((2.0 * s).round()))
+                        .bg(rgba(sel_bg)),
+                )
+            });
+
+            // Compute exact zero-width absolute caret overlay — ZERO text movement ever!
+            let caret_overlay = show_caret.then(|| {
+                let caret_byte = vr.display_byte_for_col(self.editor.cursor_col);
+                let cx_px = f32::from(shaped.x_for_index(caret_byte));
                 div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(if safe_line.is_empty() {
-                        " ".to_string()
-                    } else {
-                        safe_line
-                    })
+                    .absolute()
+                    .top(px((3.0 * s).round()))
+                    .left(px(cx_px))
+                    .w(px((2.0 * s).round().max(2.0)))
+                    .h(px((line_h - 6.0 * s).max(12.0)))
+                    .bg(rgb(pal.accent))
+            });
+
+            visible_shapes.push((vr.clone(), shaped));
+            let local_shape_idx = visible_shapes.len() - 1;
+            let row_text = if vr.display_text.is_empty() {
+                " ".to_string()
+            } else {
+                vr.display_text.clone()
+            };
+            let gutter_text = if vr.is_first {
+                format!("{:>3}", line_idx + 1)
+            } else {
+                "   ".to_string()
             };
 
-            let end_col = line.chars().count();
             line_els.push(
                 div()
-                    .id(SharedString::from(format!("ed-line-{line_idx}")))
+                    .id(SharedString::from(format!("ed-vrow-{vrow_idx}")))
                     .w_full()
-                    .min_h(px(line_h))
+                    .h(px(line_h))
                     .flex_shrink_0()
-                    .px(px((8.0 * s).round()))
-                    .py(px((2.0 * s).round()))
+                    .px(px(row_px))
                     .rounded(px((4.0 * s).round()))
                     .bg(rgb(if is_cursor_line {
                         pal.active_line_bg
                     } else {
                         pal.bg
                     }))
-                    .text_color(rgb(if is_heading { pal.accent } else { pal.text }))
+                    .text_size(px(font_px))
+                    .text_color(rgb(fg))
                     .when(is_heading, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .text_xs()
                     .cursor_text()
                     .flex()
-                    .items_start()
-                    .gap(px((8.0 * s).round()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.search_focused = false;
-                        this.editor.set_cursor(line_idx, end_col);
-                        cx.notify();
-                    }))
+                    .items_center()
+                    .gap(px(gap_x))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.context_menu = None;
+                            this.search_focused = false;
+                            this.selected_preview_block = None;
+                            if let Some((vr_ref, sh_ref)) =
+                                this.editor_visible_shapes.get(local_shape_idx)
+                            {
+                                let lx = (f32::from(ev.position.x) - this.editor_text_origin_x)
+                                    .max(0.0);
+                                let bi = sh_ref.closest_index_for_x(px(lx));
+                                let col = vr_ref.col_for_display_byte(bi);
+                                let target_line = vr_ref.line_idx;
+                                if ev.click_count >= 2 {
+                                    this.editor.select_word_at(target_line, col);
+                                    this.editor_selecting = false;
+                                } else {
+                                    this.editor
+                                        .set_cursor_ext(target_line, col, ev.modifiers.shift);
+                                    this.editor_selecting = true;
+                                }
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.search_focused = false;
+                            this.open_context_menu(
+                                f32::from(ev.position.x),
+                                f32::from(ev.position.y),
+                                ContextMenuTarget::Editor,
+                            );
+                            cx.notify();
+                        }),
+                    )
                     .child(
                         div()
-                            .w(px((28.0 * s).round()))
+                            .w(px(gutter_w))
                             .flex_shrink_0()
                             .text_color(rgb(pal.muted))
-                            .child(format!("{:>3}", line_idx + 1)),
+                            .child(gutter_text),
                     )
-                    .child(line_content),
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .children(sel_overlay)
+                            .child(row_text)
+                            .children(caret_overlay),
+                    ),
             );
         }
+
+        self.editor_visible_shapes = visible_shapes;
+
+        let fmt_bar = editable.then(|| {
+            div()
+                .w_full()
+                .h(px(fmt_bar_h))
+                .flex_shrink_0()
+                .px(px((10.0 * s).round()))
+                .bg(rgb(pal.toolbar_bg))
+                .border_b_1()
+                .border_color(rgb(pal.border))
+                .flex()
+                .items_center()
+                .gap(px((4.0 * s).round()))
+                .child(self.fmt_chip("fmt-bold", "B", NotesCmd::FormatBold, pal, s, cx))
+                .child(self.fmt_chip("fmt-italic", "I", NotesCmd::FormatItalic, pal, s, cx))
+                .child(self.fmt_chip("fmt-code", "</>", NotesCmd::FormatCode, pal, s, cx))
+                .child(self.fmt_chip("fmt-h2", "H2", NotesCmd::FormatHeading, pal, s, cx))
+                .child(self.fmt_chip("fmt-chk", "[ ]", NotesCmd::FormatChecklist, pal, s, cx))
+                .child(self.fmt_chip("fmt-ul", "•", NotesCmd::FormatBullet, pal, s, cx))
+                .child(self.fmt_chip("fmt-blk", "```", NotesCmd::FormatCodeBlock, pal, s, cx))
+        });
 
         let scrollbar = self.build_pane_scrollbar(
             DragTarget::Editor,
             &self.editor_scroll,
-            height,
+            body_h,
             cx,
         );
 
@@ -2455,32 +3004,73 @@ impl NotesView {
                 d.border_r_1().border_color(rgb(pal.border))
             })
             .flex()
+            .flex_col()
             .overflow_hidden()
-            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                let d = scroll_delta_lines(&ev.delta);
-                if d != 0 {
-                    this.editor_scroll.scroll_by(d);
-                    cx.notify();
-                }
-            }))
+            .children(fmt_bar)
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(0.0))
-                    .h_full()
-                    .px(px((10.0 * s).round()))
-                    .py(px(pad_y))
+                    .w_full()
+                    .min_h(px(0.0))
                     .flex()
-                    .flex_col()
                     .overflow_hidden()
-                    .children(line_els),
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                        let d = scroll_delta_lines(&ev.delta);
+                        if d != 0 {
+                            this.pending_scroll_to_cursor = false;
+                            this.editor_scroll.scroll_by(d);
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            this.context_menu = None;
+                            this.search_focused = false;
+                            this.selected_preview_block = None;
+                            let last_line = this.editor.lines.len().saturating_sub(1);
+                            let last_col = this
+                                .editor
+                                .lines
+                                .get(last_line)
+                                .map_or(0, |l| l.chars().count());
+                            this.editor
+                                .set_cursor_ext(last_line, last_col, ev.modifiers.shift);
+                            this.editor_selecting = false;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            this.search_focused = false;
+                            this.open_context_menu(
+                                f32::from(ev.position.x),
+                                f32::from(ev.position.y),
+                                ContextMenuTarget::Editor,
+                            );
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .px(px(pad_x))
+                            .py(px(pad_y))
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .children(line_els),
+                    )
+                    .child(scrollbar),
             )
-            .child(scrollbar)
     }
 
     fn ensure_preview_blocks_cached(&mut self) {
         if self.cached_preview_rev != self.editor.rev {
-            self.cached_preview_blocks = parse_markdown(&self.editor.text());
+            self.cached_preview_blocks = Arc::new(parse_markdown(&self.editor.text()));
             self.cached_preview_rev = self.editor.rev;
         }
     }
@@ -2494,7 +3084,7 @@ impl NotesView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         self.ensure_preview_blocks_cached();
-        let blocks = self.cached_preview_blocks.clone();
+        let blocks = Arc::clone(&self.cached_preview_blocks);
         let usable_h = (height - (32.0 * s).round()).max(64.0);
         // Compute realistic visible block budget from actual estimated block heights
         // so tall code blocks / multi-line paragraphs always scroll to the very bottom.
@@ -2510,7 +3100,8 @@ impl NotesView {
         let mut rendered_blocks: Vec<gpui::AnyElement> = Vec::new();
         for (idx, blk) in blocks[start..end].iter().enumerate() {
             let block_id = start + idx;
-            match blk {
+            let is_selected = self.selected_preview_block == Some(block_id);
+            let block_inner: gpui::AnyElement = match blk {
                 MdBlock::Heading { level, spans } => {
                     let font_px = match *level {
                         1 => (22.0 * s).round(),
@@ -2518,40 +3109,32 @@ impl NotesView {
                         3 => (14.5 * s).round(),
                         _ => (13.0 * s).round(),
                     };
-                    rendered_blocks.push(
-                        div()
-                            .w_full()
-                            .flex_shrink_0()
-                            .pb(px(if *level == 1 { (6.0 * s).round() } else { (2.0 * s).round() }))
-                            .when(*level == 1, |d| d.border_b_1().border_color(rgb(pal.border)))
-                            .text_size(px(font_px))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(pal.text))
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_x(px((4.0 * s).round()))
-                            .gap_y(px((2.0 * s).round()))
-                            .children(self.render_md_spans(block_id, spans, pal, s, false, cx))
-                            .into_any_element(),
-                    );
+                    div()
+                        .w_full()
+                        .pb(px(if *level == 1 { (6.0 * s).round() } else { (2.0 * s).round() }))
+                        .when(*level == 1, |d| d.border_b_1().border_color(rgb(pal.border)))
+                        .text_size(px(font_px))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(pal.text))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_x(px((4.0 * s).round()))
+                        .gap_y(px((2.0 * s).round()))
+                        .children(self.render_md_spans(block_id, spans, pal, s, false, cx))
+                        .into_any_element()
                 }
-                MdBlock::Paragraph(spans) => {
-                    rendered_blocks.push(
-                        div()
-                            .w_full()
-                            .flex_shrink_0()
-                            .text_sm()
-                            .text_color(rgb(pal.text))
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_x(px((4.0 * s).round()))
-                            .gap_y(px((3.0 * s).round()))
-                            .children(self.render_md_spans(block_id, spans, pal, s, false, cx))
-                            .into_any_element(),
-                    );
-                }
+                MdBlock::Paragraph(spans) => div()
+                    .w_full()
+                    .text_sm()
+                    .text_color(rgb(pal.text))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(px((4.0 * s).round()))
+                    .gap_y(px((3.0 * s).round()))
+                    .children(self.render_md_spans(block_id, spans, pal, s, false, cx))
+                    .into_any_element(),
                 MdBlock::Checklist {
                     line_idx,
                     checked,
@@ -2559,164 +3142,150 @@ impl NotesView {
                 } => {
                     let target_line = *line_idx;
                     let is_checked = *checked;
-                    rendered_blocks.push(
-                        div()
-                            .id(SharedString::from(format!("chk-{block_id}-{target_line}")))
-                            .w_full()
-                            .flex_shrink_0()
-                            .py(px((3.0 * s).round()))
-                            .flex()
-                            .items_start()
-                            .gap(px((8.0 * s).round()))
-                            .when(editable, |d| d.cursor_pointer())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.active_is_editable() {
-                                    return;
-                                }
-                                let current = this.editor.text();
-                                if let Some(updated) = toggle_checklist_line(&current, target_line) {
-                                    this.editor.replace_content_preserving_undo(&updated);
-                                    this.schedule_autosave(cx);
-                                    cx.notify();
-                                }
-                            }))
-                            .child(
-                                div()
-                                    .mt(px((2.0 * s).round()))
-                                    .w(px((16.0 * s).round()))
-                                    .h(px((16.0 * s).round()))
-                                    .rounded(px((4.0 * s).round()))
-                                    .border_1()
-                                    .border_color(rgb(if is_checked { pal.ok } else { pal.accent }))
-                                    .bg(rgb(if is_checked { pal.ok } else { pal.input_bg }))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .flex_shrink_0()
-                                    .when(is_checked, |d| {
-                                        d.child(
-                                            div()
-                                                .w(px((7.0 * s).round()))
-                                                .h(px((7.0 * s).round()))
-                                                .rounded(px((2.0 * s).round()))
-                                                .bg(rgb(0xFFFFFF)),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .text_sm()
-                                    .text_color(rgb(if is_checked { pal.muted } else { pal.text }))
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_x(px((4.0 * s).round()))
-                                    .gap_y(px((2.0 * s).round()))
-                                    .children(self.render_md_spans(
-                                        block_id,
-                                        spans,
-                                        pal,
-                                        s,
-                                        is_checked,
-                                        cx,
-                                    )),
-                            )
-                            .into_any_element(),
-                    );
+                    div()
+                        .id(SharedString::from(format!("chk-{block_id}-{target_line}")))
+                        .w_full()
+                        .py(px((3.0 * s).round()))
+                        .flex()
+                        .items_start()
+                        .gap(px((8.0 * s).round()))
+                        .when(editable, |d| d.cursor_pointer())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.active_is_editable() {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            this.context_menu = None;
+                            this.search_focused = false;
+                            this.selected_preview_block = None;
+                            let current = this.editor.text();
+                            if let Some(updated) = toggle_checklist_line(&current, target_line) {
+                                this.editor.replace_content_preserving_undo(&updated);
+                                this.schedule_autosave(cx);
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .mt(px((2.0 * s).round()))
+                                .w(px((16.0 * s).round()))
+                                .h(px((16.0 * s).round()))
+                                .rounded(px((4.0 * s).round()))
+                                .border_1()
+                                .border_color(rgb(if is_checked { pal.ok } else { pal.accent }))
+                                .bg(rgb(if is_checked { pal.ok } else { pal.input_bg }))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .when(is_checked, |d| {
+                                    d.child(
+                                        div()
+                                            .w(px((7.0 * s).round()))
+                                            .h(px((7.0 * s).round()))
+                                            .rounded(px((2.0 * s).round()))
+                                            .bg(rgb(0xFFFFFF)),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_sm()
+                                .text_color(rgb(if is_checked { pal.muted } else { pal.text }))
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_x(px((4.0 * s).round()))
+                                .gap_y(px((2.0 * s).round()))
+                                .children(self.render_md_spans(
+                                    block_id,
+                                    spans,
+                                    pal,
+                                    s,
+                                    is_checked,
+                                    cx,
+                                )),
+                        )
+                        .into_any_element()
                 }
-                MdBlock::BulletItem(spans) => {
-                    rendered_blocks.push(
+                MdBlock::BulletItem(spans) => div()
+                    .w_full()
+                    .pl(px((8.0 * s).round()))
+                    .flex()
+                    .items_start()
+                    .gap(px((8.0 * s).round()))
+                    .text_sm()
+                    .child(div().text_color(rgb(pal.accent)).child("•"))
+                    .child(
                         div()
-                            .w_full()
-                            .flex_shrink_0()
-                            .pl(px((8.0 * s).round()))
+                            .flex_1()
+                            .min_w(px(0.0))
                             .flex()
-                            .items_start()
-                            .gap(px((8.0 * s).round()))
+                            .flex_wrap()
+                            .items_center()
+                            .gap_x(px((4.0 * s).round()))
+                            .gap_y(px((2.0 * s).round()))
+                            .children(self.render_md_spans(block_id, spans, pal, s, false, cx)),
+                    )
+                    .into_any_element(),
+                MdBlock::OrderedItem { number, spans } => div()
+                    .w_full()
+                    .pl(px((8.0 * s).round()))
+                    .flex()
+                    .items_start()
+                    .gap(px((6.0 * s).round()))
+                    .text_sm()
+                    .child(
+                        div()
+                            .text_color(rgb(pal.accent))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("{number}.")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_x(px((4.0 * s).round()))
+                            .gap_y(px((2.0 * s).round()))
+                            .children(self.render_md_spans(block_id, spans, pal, s, false, cx)),
+                    )
+                    .into_any_element(),
+                MdBlock::Quote(spans) => div()
+                    .w_full()
+                    .rounded(px((5.0 * s).round()))
+                    .bg(rgb(pal.active_line_bg))
+                    .flex()
+                    .items_stretch()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w(px((4.0 * s).round()))
+                            .bg(rgb(pal.accent))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .px(px((10.0 * s).round()))
+                            .py(px((6.0 * s).round()))
                             .text_sm()
-                            .child(div().text_color(rgb(pal.accent)).child("•"))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_x(px((4.0 * s).round()))
-                                    .gap_y(px((2.0 * s).round()))
-                                    .children(self.render_md_spans(block_id, spans, pal, s, false, cx)),
-                            )
-                            .into_any_element(),
-                    );
-                }
-                MdBlock::OrderedItem { number, spans } => {
-                    rendered_blocks.push(
-                        div()
-                            .w_full()
-                            .flex_shrink_0()
-                            .pl(px((8.0 * s).round()))
+                            .text_color(rgb(pal.muted))
                             .flex()
-                            .items_start()
-                            .gap(px((6.0 * s).round()))
-                            .text_sm()
-                            .child(
-                                div()
-                                    .text_color(rgb(pal.accent))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("{number}.")),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_x(px((4.0 * s).round()))
-                                    .gap_y(px((2.0 * s).round()))
-                                    .children(self.render_md_spans(block_id, spans, pal, s, false, cx)),
-                            )
-                            .into_any_element(),
-                    );
-                }
-                MdBlock::Quote(spans) => {
-                    rendered_blocks.push(
-                        div()
-                            .w_full()
-                            .flex_shrink_0()
-                            .rounded(px((5.0 * s).round()))
-                            .bg(rgb(pal.active_line_bg))
-                            .flex()
-                            .items_stretch()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .w(px((4.0 * s).round()))
-                                    .bg(rgb(pal.accent))
-                                    .flex_shrink_0(),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .px(px((10.0 * s).round()))
-                                    .py(px((6.0 * s).round()))
-                                    .text_sm()
-                                    .text_color(rgb(pal.muted))
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_x(px((4.0 * s).round()))
-                                    .gap_y(px((2.0 * s).round()))
-                                    .children(self.render_md_spans(block_id, spans, pal, s, false, cx)),
-                            )
-                            .into_any_element(),
-                    );
-                }
+                            .flex_wrap()
+                            .items_center()
+                            .gap_x(px((4.0 * s).round()))
+                            .gap_y(px((2.0 * s).round()))
+                            .children(self.render_md_spans(block_id, spans, pal, s, false, cx)),
+                    )
+                    .into_any_element(),
                 MdBlock::CodeBlock { lang, code } => {
-                    let code_copy = sanitize_multiline_clipboard(code);
+                    let code_copy = sanitize_multiline_text(code);
                     let toast_msg = copied_toast.clone();
                     let lang_label = if lang.is_empty() {
                         "code".to_string()
@@ -2736,87 +3305,129 @@ impl NotesView {
                         ));
                     }
 
-                    rendered_blocks.push(
-                        div()
-                            .w_full()
-                            .flex_shrink_0()
-                            .rounded(px((8.0 * s).round()))
-                            .bg(rgb(pal.code_bg))
+                    div()
+                        .w_full()
+                        .rounded(px((8.0 * s).round()))
+                        .bg(rgb(pal.code_bg))
+                        .border_1()
+                        .border_color(rgb(pal.border))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .w_full()
+                                .flex_shrink_0()
+                                .px(px((10.0 * s).round()))
+                                .py(px((5.0 * s).round()))
+                                .border_b_1()
+                                .border_color(rgba(0xFFFFFF18))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .child(div().text_color(rgb(0x98A0AE)).child(lang_label))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("copy-code-{block_id}")))
+                                        .px(px((8.0 * s).round()))
+                                        .py(px((2.0 * s).round()))
+                                        .rounded(px((4.0 * s).round()))
+                                        .bg(rgba(0xFFFFFF1A))
+                                        .text_color(rgb(0xEEF1F6))
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                code_copy.clone(),
+                                            ));
+                                            this.set_toast_auto_clear(toast_msg.clone(), cx);
+                                            cx.notify();
+                                        }))
+                                        .child(copy_label.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex_shrink_0()
+                                .p(px((10.0 * s).round()))
+                                .flex()
+                                .flex_col()
+                                .gap(px((2.0 * s).round()))
+                                .text_xs()
+                                .text_color(rgb(pal.code_fg))
+                                .children(code_lines.into_iter().map(|cl| {
+                                    div()
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(if cl.is_empty() {
+                                            " ".to_string()
+                                        } else {
+                                            cl
+                                        })
+                                })),
+                        )
+                        .into_any_element()
+                }
+                MdBlock::Rule => div()
+                    .w_full()
+                    .h(px(1.0))
+                    .my(px((6.0 * s).round()))
+                    .bg(rgb(pal.border))
+                    .into_any_element(),
+            };
+
+            let is_checklist = matches!(blk, MdBlock::Checklist { .. });
+            rendered_blocks.push(
+                div()
+                    .id(SharedString::from(format!("pv-blk-{block_id}")))
+                    .w_full()
+                    .flex_shrink_0()
+                    .rounded(px((6.0 * s).round()))
+                    .px(px((4.0 * s).round()))
+                    .py(px((2.0 * s).round()))
+                    .when(is_selected, |d| {
+                        d.bg(rgb(pal.accent_soft))
                             .border_1()
-                            .border_color(rgb(pal.border))
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex_shrink_0()
-                                    .px(px((10.0 * s).round()))
-                                    .py(px((5.0 * s).round()))
-                                    .border_b_1()
-                                    .border_color(rgba(0xFFFFFF18))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_xs()
-                                    .child(div().text_color(rgb(0x98A0AE)).child(lang_label))
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("copy-code-{block_id}")))
-                                            .px(px((8.0 * s).round()))
-                                            .py(px((2.0 * s).round()))
-                                            .rounded(px((4.0 * s).round()))
-                                            .bg(rgba(0xFFFFFF1A))
-                                            .text_color(rgb(0xEEF1F6))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    code_copy.clone(),
-                                                ));
-                                                this.set_toast_auto_clear(toast_msg.clone(), cx);
-                                                cx.notify();
-                                            }))
-                                            .child(copy_label.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex_shrink_0()
-                                    .p(px((10.0 * s).round()))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px((2.0 * s).round()))
-                                    .text_xs()
-                                    .text_color(rgb(pal.code_fg))
-                                    .children(code_lines.into_iter().map(|cl| {
-                                        div()
-                                            .w_full()
-                                            .flex_shrink_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .child(if cl.is_empty() {
-                                                " ".to_string()
-                                            } else {
-                                                cl
-                                            })
-                                    })),
-                            )
-                            .into_any_element(),
-                    );
-                }
-                MdBlock::Rule => {
-                    rendered_blocks.push(
-                        div()
-                            .w_full()
-                            .flex_shrink_0()
-                            .h(px(1.0))
-                            .my(px((6.0 * s).round()))
-                            .bg(rgb(pal.border))
-                            .into_any_element(),
-                    );
-                }
-            }
+                            .border_color(rgb(pal.accent))
+                    })
+                    .when(!(is_checklist && editable), |d| {
+                        d.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.context_menu = None;
+                                this.search_focused = false;
+                                this.editor.clear_selection();
+                                this.selected_preview_block = Some(block_id);
+                                cx.notify();
+                            }),
+                        )
+                    })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.search_focused = false;
+                            this.editor.clear_selection();
+                            this.selected_preview_block = Some(block_id);
+                            this.open_context_menu(
+                                f32::from(ev.position.x),
+                                f32::from(ev.position.y),
+                                ContextMenuTarget::Preview,
+                            );
+                            cx.notify();
+                        }),
+                    )
+                    .child(block_inner)
+                    .into_any_element(),
+            );
         }
 
         let scrollbar = self.build_pane_scrollbar(
@@ -2841,16 +3452,38 @@ impl NotesView {
                     cx.notify();
                 }
             }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.context_menu = None;
+                    this.search_focused = false;
+                    this.selected_preview_block = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.search_focused = false;
+                    this.selected_preview_block = None;
+                    this.open_context_menu(
+                        f32::from(ev.position.x),
+                        f32::from(ev.position.y),
+                        ContextMenuTarget::Preview,
+                    );
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
                     .h_full()
-                    .px(px((20.0 * s).round()))
-                    .py(px((16.0 * s).round()))
+                    .px(px((16.0 * s).round()))
+                    .py(px((14.0 * s).round()))
                     .flex()
                     .flex_col()
-                    .gap(px((10.0 * s).round()))
+                    .gap(px((8.0 * s).round()))
                     .overflow_hidden()
                     .children(rendered_blocks),
             )
@@ -2965,7 +3598,12 @@ impl NotesView {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.clear_transient_state();
                                 this.filter = FolderFilter::Tag(tag_key.clone());
                                 this.list_scroll.offset = 0;
                                 cx.notify();
@@ -2987,33 +3625,49 @@ impl NotesView {
     }
 
     fn render_status_bar(
-        &self,
+        &mut self,
         pal: NotesPalette,
         s: f32,
         bar_h: f32,
         visible_notes: usize,
     ) -> impl IntoElement + use<> {
-        let (words, chars) = self.editor.word_and_char_counts();
+        if self.cached_word_counts.0 != Some(self.editor.rev) {
+            let (w, c) = self.editor.word_and_char_counts();
+            self.cached_word_counts = (Some(self.editor.rev), w, c);
+        }
+        let (_, words, chars) = self.cached_word_counts;
         let save_status = if self.saving_in_flight > 0 || self.editor.dirty {
             self.catalog.tr("Unsaved changes")
         } else {
             self.catalog.tr("Saved")
         };
+        let location_label = |note: &NoteMeta| -> String {
+            let fname = note
+                .path
+                .file_name()
+                .map(|n| sanitize_display_text(&n.to_string_lossy()))
+                .unwrap_or_else(|| sanitize_display_text(&note.path.display().to_string()));
+            if note.external {
+                sanitize_display_text(&note.path.display().to_string())
+            } else if !note.folder.is_empty() {
+                format!("{} / {fname}", sanitize_display_text(&note.folder))
+            } else {
+                fname
+            }
+        };
         let left_text = match (&self.status_toast, &self.active_note) {
-            (Some((toast, _)), Some(note)) => format!(
-                "{toast}  ·  {}",
-                sanitize_display_text(&note.path.display().to_string())
-            ),
+            (Some((toast, _)), Some(note)) => format!("{toast}  ·  {}", location_label(note)),
             (Some((toast, _)), None) => toast.clone(),
-            (None, Some(note)) => format!(
-                "{save_status}  ·  {}",
-                sanitize_display_text(&note.path.display().to_string())
-            ),
+            (None, Some(note)) => format!("{save_status}  ·  {}", location_label(note)),
             (None, None) => save_status.to_string(),
         };
+        let notes_unit = if visible_notes == 1 {
+            self.catalog.tr("note")
+        } else {
+            self.catalog.tr("notes")
+        };
         let right_text = format!(
-            "{visible_notes} {}  ·  {words} {}  ·  {chars} {}",
-            self.catalog.tr("notes"),
+            "{visible_notes} {notes_unit}  ·  {words} {}  ·  {chars} {}",
             self.catalog.tr("words"),
             self.catalog.tr("chars")
         );
@@ -3040,6 +3694,226 @@ impl NotesView {
                     .child(left_text),
             )
             .child(div().flex_shrink_0().child(right_text))
+    }
+
+    fn render_context_menu(
+        &self,
+        vp_w: f32,
+        vp_h: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let cm = self.context_menu?;
+        let editable = self.active_is_editable();
+        let has_note = self.active_note.is_some();
+        let note_in_trash = self.active_note.as_ref().is_some_and(|n| n.in_trash);
+        let note_pinned = self.active_note.as_ref().is_some_and(|n| n.pinned);
+        let note_external = self.active_note.as_ref().is_some_and(|n| n.external);
+        let has_sel = self.editor.has_selection();
+
+        let entries: Vec<(MenuItem, Option<NotesCmd>)> = match cm.target {
+            ContextMenuTarget::Editor => vec![
+                (
+                    MenuItem::action(self.catalog.tr("Cut"))
+                        .with_shortcut("Alt+X")
+                        .with_enabled(editable && has_sel),
+                    Some(NotesCmd::Cut),
+                ),
+                (
+                    MenuItem::action(self.catalog.tr("Copy"))
+                        .with_shortcut("Alt+C")
+                        .with_enabled(has_note),
+                    Some(NotesCmd::Copy),
+                ),
+                (
+                    MenuItem::action(self.catalog.tr("Paste"))
+                        .with_shortcut("Alt+V")
+                        .with_enabled(editable),
+                    Some(NotesCmd::Paste),
+                ),
+                (
+                    MenuItem::action(self.catalog.tr("Select All"))
+                        .with_shortcut("Alt+A")
+                        .with_enabled(editable),
+                    Some(NotesCmd::SelectAll),
+                ),
+                (MenuItem::Separator, None),
+                (
+                    MenuItem::action(self.catalog.tr("Bold"))
+                        .with_shortcut("Alt+B")
+                        .with_enabled(editable),
+                    Some(NotesCmd::FormatBold),
+                ),
+                (
+                    MenuItem::action(self.catalog.tr("Italic"))
+                        .with_shortcut("Alt+I")
+                        .with_enabled(editable),
+                    Some(NotesCmd::FormatItalic),
+                ),
+                (
+                    MenuItem::action(self.catalog.tr("Inline Code"))
+                        .with_shortcut("Alt+K")
+                        .with_enabled(editable),
+                    Some(NotesCmd::FormatCode),
+                ),
+                (
+                    MenuItem::action(self.catalog.tr("Checklist"))
+                        .with_shortcut("Alt+L")
+                        .with_enabled(editable),
+                    Some(NotesCmd::FormatChecklist),
+                ),
+                (
+                    MenuItem::action(self.catalog.tr("Code Block")).with_enabled(editable),
+                    Some(NotesCmd::FormatCodeBlock),
+                ),
+                (MenuItem::Separator, None),
+                (
+                    MenuItem::action(self.catalog.tr("Undo"))
+                        .with_shortcut("Alt+Z")
+                        .with_enabled(editable && self.editor.can_undo()),
+                    Some(NotesCmd::Undo),
+                ),
+                (
+                    MenuItem::action(self.catalog.tr("Redo"))
+                        .with_shortcut("Alt+Y")
+                        .with_enabled(editable && self.editor.can_redo()),
+                    Some(NotesCmd::Redo),
+                ),
+            ],
+            ContextMenuTarget::Preview => vec![
+                (
+                    MenuItem::action(self.catalog.tr("Copy"))
+                        .with_shortcut("Alt+C")
+                        .with_enabled(has_note),
+                    Some(NotesCmd::Copy),
+                ),
+                (
+                    MenuItem::action(self.catalog.tr("Copy Note")).with_enabled(has_note),
+                    Some(NotesCmd::CopyNote),
+                ),
+                (
+                    MenuItem::action(self.catalog.tr("Copy as HTML")).with_enabled(has_note),
+                    Some(NotesCmd::CopyAsHtml),
+                ),
+                (MenuItem::Separator, None),
+                (
+                    MenuItem::action(self.catalog.tr("Edit Mode")).with_shortcut("Alt+1"),
+                    Some(NotesCmd::SetViewMode(ViewMode::Edit)),
+                ),
+                (
+                    MenuItem::action(self.catalog.tr("Split Mode")).with_shortcut("Alt+2"),
+                    Some(NotesCmd::SetViewMode(ViewMode::Split)),
+                ),
+                (MenuItem::Separator, None),
+                (
+                    MenuItem::action(self.catalog.tr("Print…"))
+                        .with_shortcut("Alt+P")
+                        .with_enabled(has_note && !self.printing),
+                    Some(NotesCmd::Print),
+                ),
+            ],
+            ContextMenuTarget::NoteCard => vec![
+                (
+                    MenuItem::action(if note_pinned {
+                        self.catalog.tr("Unpin Note")
+                    } else {
+                        self.catalog.tr("Pin Note")
+                    })
+                    .with_enabled(editable && !note_external),
+                    Some(NotesCmd::TogglePin),
+                ),
+                (
+                    MenuItem::action(self.catalog.tr("Duplicate Note"))
+                        .with_enabled(editable && !note_external),
+                    Some(NotesCmd::DuplicateNote),
+                ),
+                (MenuItem::Separator, None),
+                (
+                    MenuItem::action(self.catalog.tr("Export as HTML…")).with_enabled(has_note),
+                    Some(NotesCmd::ExportHtml),
+                ),
+                (
+                    MenuItem::action(self.catalog.tr("Export as Markdown…")).with_enabled(has_note),
+                    Some(NotesCmd::ExportMarkdown),
+                ),
+                (MenuItem::Separator, None),
+                (
+                    if note_in_trash {
+                        MenuItem::action(self.catalog.tr("Restore Note")).with_enabled(has_note)
+                    } else {
+                        MenuItem::action(self.catalog.tr("Move to Trash"))
+                            .with_shortcut("Alt+Backspace")
+                            .with_enabled(has_note && !note_external)
+                    },
+                    Some(if note_in_trash {
+                        NotesCmd::RestoreFromTrash
+                    } else {
+                        NotesCmd::MoveToTrash
+                    }),
+                ),
+            ],
+        };
+
+        let items: Vec<MenuItem> = entries.iter().map(|(it, _)| it.clone()).collect();
+        let cmds: Vec<Option<NotesCmd>> = entries.into_iter().map(|(_, c)| c).collect();
+        let m = self.theme.metrics();
+        let menu_w = menu_dropdown_width(&self.theme, &items, 190.0);
+        let item_h = (m.plain_font + 10.0).ceil();
+        let est_h: f32 = items
+            .iter()
+            .map(|it| match it {
+                MenuItem::Separator => 7.0,
+                _ => item_h,
+            })
+            .sum::<f32>()
+            + 10.0;
+        let left = cm.x.clamp(8.0, (vp_w - menu_w - 8.0).max(8.0));
+        let top = cm.y.clamp(8.0, (vp_h - est_h - 8.0).max(8.0));
+
+        let ent_sel = cx.entity().clone();
+        let popup = renku_popup_menu_items(&self.theme, &items, None, menu_w, move |idx, _ev, win, cx| {
+            let cmd = cmds.get(idx).and_then(|c| c.clone());
+            ent_sel.update(cx, |this, cx| {
+                if let Some(c) = cmd {
+                    this.dispatch_cmd(c, win, cx);
+                } else {
+                    this.context_menu = None;
+                    cx.notify();
+                }
+            });
+        });
+
+        Some(
+            div()
+                .id("notes-context-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(div().absolute().left(px(left)).top(px(top)).child(popup)),
+        )
     }
 
     fn render_new_folder_dialog(
@@ -3123,18 +3997,13 @@ enum SidebarRow {
     },
 }
 
-fn sanitize_multiline_clipboard(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for line in input.lines() {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        let clean: String = line
-            .chars()
-            .filter(|&c| c == '\t' || !is_unsafe_display_char(c))
-            .collect();
-        out.push_str(&clean);
+fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars || max_chars < 4 {
+        return s.to_string();
     }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
     out
 }
 
@@ -3342,10 +4211,12 @@ mod tests {
         let vis = estimate_visible_blocks(&blocks, 0, 500.0, 1.0);
         assert!(vis < blocks.len());
 
-        // Multiline clipboard sanitization strips BiDi while keeping tabs/newlines
+        // Multiline sanitization strips ANSI CSI/OSC and BiDi while keeping tabs/newlines
         assert_eq!(
-            sanitize_multiline_clipboard("line1\n\t\u{202E}line2"),
+            sanitize_multiline_text("line1\n\t\x1b[31m\u{202E}line2\x1b[0m"),
             "line1\n\tline2"
         );
+        assert_eq!(truncate_ellipsis("short", 10), "short");
+        assert_eq!(truncate_ellipsis("abcdefghij", 6), "abcde…");
     }
 }

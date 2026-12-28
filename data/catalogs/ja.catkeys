@@ -80,3 +80,10 @@ Print failed	Notes		印刷に失敗しました
 Open Markdown File	Notes		Markdownファイルを開く
 Save failed	Notes		保存に失敗しました
 Failed to open note	Notes		メモを開けませんでした
+Cut	Notes		切り取り
+Select All	Notes		すべて選択
+Copy as HTML	Notes		HTMLとしてコピー
+Duplicate Note	Notes		メモを複製
+Duplicated note	Notes		メモを複製しました
+Copied HTML to clipboard	Notes		HTMLをクリップボードにコピーしました
+note	Notes		件のメモ
