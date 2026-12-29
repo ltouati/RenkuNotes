@@ -64,11 +64,12 @@ EOF
 Body line one.
 EOF
   /boot/system/apps/Notes --file "$VAULT/Welcome.md" \
-    --export-html /tmp/notes_export.html \
-    --export-md /tmp/notes_export.md
-  grep -qi "<!DOCTYPE html>" /tmp/notes_export.html
-  grep -q "Welcome to RenkuOS Notes" /tmp/notes_export.html
-  grep -q "Pure-Rust GPUI Markdown editor" /tmp/notes_export.md
+    --export-html "$VAULT/export.html" \
+    --export-md "$VAULT/export.md"
+  grep -qi "<!DOCTYPE html>" "$VAULT/export.html"
+  grep -q "Welcome to RenkuOS Notes" "$VAULT/export.html"
+  grep -q "Pure-Rust GPUI Markdown editor" "$VAULT/export.md"
+  rm -f "$VAULT/export.html" "$VAULT/export.md"
 }
 
 case_external_file_and_recent_notes() {
