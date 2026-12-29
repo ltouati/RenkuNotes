@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod e2e;
 pub mod editor;
 pub mod i18n;
 pub mod markdown;

@@ -413,13 +413,45 @@ fn escape_html(s: &str) -> String {
     out
 }
 
-fn is_safe_html_url(url: &str) -> bool {
+/// Returns `true` only for safe external link URLs (`http://`, `https://`, `mailto:`)
+/// free of control/whitespace/BiDi/shell-unsafe characters and bounded to 2048 bytes.
+pub fn is_safe_link_url(url: &str) -> bool {
     let trimmed = url.trim();
-    if trimmed.chars().any(is_unsafe_display_char) {
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return false;
+    }
+    if trimmed.chars().any(|c| {
+        is_unsafe_display_char(c)
+            || c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '`' | '$' | '|' | ';' | '<' | '>' | '"' | '\'' | '\\' | '{' | '}'
+            )
+    }) {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+    if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    {
+        return !rest.is_empty() && !rest.starts_with('/') && !rest.starts_with('.');
+    }
+    if let Some(rest) = lower.strip_prefix("mailto:") {
+        if let Some((local, domain)) = rest.split_once('@') {
+            return !local.is_empty()
+                && !local.starts_with('-')
+                && !domain.is_empty()
+                && domain.contains('.');
+        }
+        return false;
+    }
+    false
+}
+
+fn is_safe_html_url(url: &str) -> bool {
+    is_safe_link_url(url)
 }
 
 fn sanitize_lang_class(lang: &str) -> String {
@@ -662,5 +694,26 @@ mod tests {
             "Hello world code safe (https://renkuos.org) bad"
         );
         assert_eq!(block_plain_text(&blocks[2]), "[x] Done");
+    }
+
+    #[test]
+    fn safe_link_url_accepts_http_https_mailto_and_rejects_unsafe_schemes_or_shell_chars() {
+        assert!(is_safe_link_url("https://renkuos.org"));
+        assert!(is_safe_link_url("http://example.com/path?a=1&b=2#sec"));
+        assert!(is_safe_link_url("mailto:hello@renkuos.org"));
+        assert!(is_safe_link_url("  https://en.wikipedia.org/wiki/Haiku_(OS)  "));
+
+        assert!(!is_safe_link_url(""));
+        assert!(!is_safe_link_url("https://"));
+        assert!(!is_safe_link_url("javascript:alert(1)"));
+        assert!(!is_safe_link_url("file:///etc/passwd"));
+        assert!(!is_safe_link_url("data:text/html,<script>alert(1)</script>"));
+        assert!(!is_safe_link_url("https://evil.com/`id`"));
+        assert!(!is_safe_link_url("https://evil.com/$(whoami)"));
+        assert!(!is_safe_link_url("https://evil.com;rm -rf /"));
+        assert!(!is_safe_link_url("https://evil.com|cat"));
+        assert!(!is_safe_link_url("https://evil.com/a b"));
+        assert!(!is_safe_link_url("mailto:-evil@example.com"));
+        assert!(!is_safe_link_url("mailto:notanemail"));
     }
 }

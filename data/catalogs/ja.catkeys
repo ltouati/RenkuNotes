@@ -87,3 +87,8 @@ Duplicate Note	Notes		メモを複製
 Duplicated note	Notes		メモを複製しました
 Copied HTML to clipboard	Notes		HTMLをクリップボードにコピーしました
 note	Notes		件のメモ
+Empty Trash?	Notes		ゴミ箱を空にしますか？
+Permanently delete all notes in Trash? This cannot be undone.	Notes		ゴミ箱内のすべてのメモを完全に削除しますか？この操作は元に戻せません。
+Opened link	Notes		リンクを開きました
+Copied link to clipboard	Notes		リンクをクリップボードにコピーしました
+Blocked unsafe link	Notes		安全でないリンクをブロックしました

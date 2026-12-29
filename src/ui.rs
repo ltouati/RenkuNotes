@@ -5,9 +5,9 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
+    App, AppContext, ClipboardItem, Context, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
     StatefulInteractiveElement, Styled, TextRun, Window, div, px, rgb, rgba,
 };
 use renku_kit::animation::{Motion, RenkuAnimateExt};
@@ -17,10 +17,11 @@ use renku_kit::{
     renku_menu_bar_height, renku_menu_bar_with_submenus, renku_popup_menu_items,
     renku_vertical_scrollbar, user_home_dir,
 };
+use renku_notes::e2e::{E2eAction, read_e2e_actions_bounded, write_e2e_marker};
 use renku_notes::editor::{EditorBuffer, VisualRow, wrap_line_visual_rows};
 use renku_notes::i18n::Catalog;
 use renku_notes::markdown::{
-    MdBlock, MdSpan, block_plain_text, parse_markdown, render_markdown_to_html,
+    MdBlock, MdSpan, block_plain_text, is_safe_link_url, parse_markdown, render_markdown_to_html,
     toggle_checklist_line,
 };
 use renku_notes::menus::{NotesCmd, NotesMenuState, build_notes_menus};
@@ -56,6 +57,12 @@ enum VaultJob {
         pinned: bool,
         reply: mpsc::SyncSender<Result<(), String>>,
     },
+    SetPinned {
+        vault: PathBuf,
+        path: PathBuf,
+        pinned: bool,
+        reply: mpsc::SyncSender<Result<(), String>>,
+    },
     SaveRecent(RecentNotes),
     Flush(mpsc::SyncSender<()>),
 }
@@ -74,6 +81,14 @@ fn spawn_vault_worker() -> mpsc::Sender<VaultJob> {
                         reply,
                     } => {
                         let _ = reply.send(save_note(&path, &content, pinned));
+                    }
+                    VaultJob::SetPinned {
+                        vault,
+                        path,
+                        pinned,
+                        reply,
+                    } => {
+                        let _ = reply.send(set_note_pinned(&vault, &path, pinned));
                     }
                     VaultJob::SaveRecent(recent) => {
                         recent.save_default();
@@ -112,9 +127,19 @@ fn main() {
 ";
 
 #[derive(Debug, Clone)]
+pub struct NotesLaunchConfig {
+    pub vault_dir: PathBuf,
+    pub initial_file: Option<PathBuf>,
+    pub initial_view: ViewMode,
+    pub e2e_actions_path: Option<PathBuf>,
+    pub headless: bool,
+}
+
+#[derive(Debug, Clone)]
 struct NewFolderDialog {
     name: String,
     error: Option<String>,
+    selected_all: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +200,7 @@ pub struct NotesView {
     filter: FolderFilter,
     search_query: String,
     search_focused: bool,
+    search_selected_all: bool,
     view_mode: ViewMode,
     show_sidebar: bool,
     active_note: Option<NoteMeta>,
@@ -184,7 +210,10 @@ pub struct NotesView {
     open_submenu: Option<usize>,
     context_menu: Option<ContextMenuState>,
     new_folder_dialog: Option<NewFolderDialog>,
+    confirm_empty_trash: bool,
     status_toast: Option<(String, Instant)>,
+    last_opened_link: Option<String>,
+    headless: bool,
     sidebar_scroll: ScrollBarState,
     list_scroll: ScrollBarState,
     editor_scroll: ScrollBarState,
@@ -233,9 +262,7 @@ impl NotesView {
     pub fn new(
         theme: HaikuTheme,
         catalog: Catalog,
-        vault_dir: PathBuf,
-        initial_file: Option<PathBuf>,
-        initial_view: ViewMode,
+        config: NotesLaunchConfig,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -247,14 +274,15 @@ impl NotesView {
             focus_handle,
             theme,
             catalog,
-            vault_dir,
+            vault_dir: config.vault_dir,
             notes: Vec::new(),
             folders: Vec::new(),
             tags: Vec::new(),
             filter: FolderFilter::AllNotes,
             search_query: String::new(),
             search_focused: false,
-            view_mode: initial_view,
+            search_selected_all: false,
+            view_mode: config.initial_view,
             show_sidebar: true,
             active_note: None,
             editor: EditorBuffer::new(""),
@@ -263,7 +291,10 @@ impl NotesView {
             open_submenu: None,
             context_menu: None,
             new_folder_dialog: None,
+            confirm_empty_trash: false,
             status_toast: None,
+            last_opened_link: None,
+            headless: config.headless,
             sidebar_scroll: ScrollBarState::new(),
             list_scroll: ScrollBarState::new(),
             editor_scroll: ScrollBarState::new(),
@@ -295,7 +326,7 @@ impl NotesView {
 
         view.reload_vault_sync();
 
-        if let Some(file_path) = initial_file {
+        if let Some(file_path) = config.initial_file {
             view.open_external_or_vault_file(file_path, cx);
         } else {
             if view.notes.is_empty()
@@ -309,6 +340,34 @@ impl NotesView {
             {
                 view.open_note_meta(first, cx);
             }
+        }
+
+        if let Some(script_path) = config.e2e_actions_path
+            && let Ok(steps) = read_e2e_actions_bounded(&script_path)
+        {
+            let win_handle = window.window_handle();
+            cx.spawn(async move |this, cx| {
+                for step in steps {
+                    match step {
+                        E2eAction::SleepMs(ms) => {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(ms))
+                                .await;
+                        }
+                        other => {
+                            let ok = cx
+                                .update_window(win_handle, |_, window, cx| {
+                                    this.update(cx, |v, cx| v.run_e2e_action(other, window, cx))
+                                })
+                                .is_ok();
+                            if !ok {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .detach();
         }
 
         view
@@ -787,10 +846,27 @@ impl NotesView {
                 .then_with(|| b.modified_epoch.cmp(&a.modified_epoch))
                 .then_with(|| a.title.cmp(&b.title))
         });
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .io_tx
+            .send(VaultJob::SetPinned {
+                vault,
+                path,
+                pinned: next,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { set_note_pinned(&vault, &path, next) })
+                .spawn(async move {
+                    reply_rx
+                        .recv()
+                        .unwrap_or_else(|_| Err("pin worker stopped".to_string()))
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if let Err(e) = res {
@@ -854,6 +930,27 @@ impl NotesView {
         }
     }
 
+    fn request_empty_trash(&mut self) {
+        if !self.notes.iter().any(|n| n.in_trash) {
+            return;
+        }
+        self.menu_bar.close();
+        self.open_submenu = None;
+        self.context_menu = None;
+        self.search_focused = false;
+        self.search_selected_all = false;
+        self.confirm_empty_trash = true;
+    }
+
+    fn cancel_empty_trash(&mut self) {
+        self.confirm_empty_trash = false;
+    }
+
+    fn confirm_empty_trash_action(&mut self, cx: &mut Context<Self>) {
+        self.confirm_empty_trash = false;
+        self.empty_vault_trash(cx);
+    }
+
     fn empty_vault_trash(&mut self, cx: &mut Context<Self>) {
         self.drain_io_queue();
         if empty_trash(&self.vault_dir).is_ok() {
@@ -863,9 +960,35 @@ impl NotesView {
                 self.editor.load("");
                 self.clear_transient_state();
             }
-            self.reload_vault_async(cx);
+            self.reload_vault_sync();
             self.set_toast_auto_clear(self.catalog.tr("Trash emptied").to_string(), cx);
         }
+    }
+
+    fn open_markdown_link(&mut self, url: &str, cx: &mut Context<Self>) -> bool {
+        let trimmed = url.trim();
+        if !is_safe_link_url(trimmed) {
+            self.set_toast_auto_clear(self.catalog.tr("Blocked unsafe link").to_string(), cx);
+            return false;
+        }
+        self.last_opened_link = Some(trimmed.to_string());
+        let display_url = sanitize_display_text(trimmed);
+        if !cfg!(test) && !self.headless && spawn_open_url(trimmed) {
+            self.set_toast_auto_clear(
+                format!("{}: {display_url}", self.catalog.tr("Opened link")),
+                cx,
+            );
+        } else {
+            cx.write_to_clipboard(ClipboardItem::new_string(trimmed.to_string()));
+            self.set_toast_auto_clear(
+                format!(
+                    "{}: {display_url}",
+                    self.catalog.tr("Copied link to clipboard")
+                ),
+                cx,
+            );
+        }
+        true
     }
 
     fn open_file_panel(&mut self, cx: &mut Context<Self>) {
@@ -1140,9 +1263,11 @@ impl NotesView {
             NotesCmd::NewNote => self.create_new_note(cx),
             NotesCmd::NewFolder => {
                 self.search_focused = false;
+                self.search_selected_all = false;
                 self.new_folder_dialog = Some(NewFolderDialog {
                     name: String::new(),
                     error: None,
+                    selected_all: false,
                 });
             }
             NotesCmd::OpenFile => self.open_file_panel(cx),
@@ -1175,11 +1300,12 @@ impl NotesView {
             NotesCmd::Print => self.handle_print(cx),
             NotesCmd::MoveToTrash => self.move_active_to_trash(cx),
             NotesCmd::RestoreFromTrash => self.restore_active_from_trash(cx),
-            NotesCmd::EmptyTrash => self.empty_vault_trash(cx),
+            NotesCmd::EmptyTrash => self.request_empty_trash(),
             NotesCmd::Quit => {
                 self.cancel_print.store(true, Ordering::SeqCst);
                 let _ = self.flush_active_save_sync();
                 window.remove_window();
+                cx.quit();
             }
             NotesCmd::Undo => {
                 if self.active_is_editable() && self.editor.undo() {
@@ -1358,14 +1484,274 @@ impl NotesView {
         cx.notify();
     }
 
+    fn run_e2e_action(&mut self, action: E2eAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            E2eAction::SleepMs(_) => {}
+            E2eAction::Quit => self.dispatch_cmd(NotesCmd::Quit, window, cx),
+            E2eAction::TypeText(text) => {
+                if let Some(d) = self.new_folder_dialog.as_mut() {
+                    if d.selected_all {
+                        d.name.clear();
+                        d.selected_all = false;
+                    }
+                    for ch in sanitize_display_text(&text).chars() {
+                        if d.name.chars().count() < 48 {
+                            d.name.push(ch);
+                        }
+                    }
+                    d.error = None;
+                } else if self.search_focused {
+                    if self.search_selected_all {
+                        self.search_query.clear();
+                        self.search_selected_all = false;
+                    }
+                    for ch in sanitize_display_text(&text).chars() {
+                        if self.search_query.chars().count() < 80 {
+                            self.search_query.push(ch);
+                        }
+                    }
+                    self.list_scroll.offset = 0;
+                } else if self.view_mode != ViewMode::Preview && self.active_is_editable() {
+                    self.menu_bar.close();
+                    self.open_submenu = None;
+                    self.context_menu = None;
+                    let clean = sanitize_multiline_text(&text);
+                    if self.editor.insert_str(&clean) {
+                        self.selected_preview_block = None;
+                        self.ensure_cursor_visible();
+                        self.schedule_autosave(cx);
+                    }
+                }
+                cx.notify();
+            }
+            E2eAction::Key(k) => {
+                let ev = KeyDownEvent {
+                    keystroke: gpui::Keystroke {
+                        modifiers: gpui::Modifiers::default(),
+                        key: k,
+                        key_char: None,
+                    },
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                self.on_key_down(&ev, window, cx);
+            }
+            E2eAction::Marker(path) => {
+                let _ = self.flush_active_save_sync();
+                let trash_count = self.notes.iter().filter(|n| n.in_trash).count();
+                let active_title = self
+                    .active_note
+                    .as_ref()
+                    .map(|n| n.title.as_str())
+                    .unwrap_or("");
+                let active_pinned = self.active_note.as_ref().is_some_and(|n| n.pinned);
+                let active_in_trash = self.active_note.as_ref().is_some_and(|n| n.in_trash);
+                let modal = if self.confirm_empty_trash {
+                    "confirm_empty_trash"
+                } else if self.new_folder_dialog.is_some() {
+                    "new_folder"
+                } else {
+                    "none"
+                };
+                let content = format!(
+                    "filter={:?}\nview={:?}\nnotes={}\ntrash={}\nfolders={}\nactive_title={}\nactive_pinned={}\nactive_in_trash={}\nmodal={}\n",
+                    self.filter,
+                    self.view_mode,
+                    self.notes.len(),
+                    trash_count,
+                    self.folders.join(","),
+                    active_title,
+                    active_pinned,
+                    active_in_trash,
+                    modal,
+                );
+                write_e2e_marker(&path, &content);
+            }
+            E2eAction::Cmd(raw) => {
+                let trimmed = raw.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                match lower.as_str() {
+                    "new" | "new-note" => self.dispatch_cmd(NotesCmd::NewNote, window, cx),
+                    "new-folder" => self.dispatch_cmd(NotesCmd::NewFolder, window, cx),
+                    "save" => {
+                        let _ = self.flush_active_save_sync();
+                        cx.notify();
+                    }
+                    "pin" | "toggle-pin" => self.dispatch_cmd(NotesCmd::TogglePin, window, cx),
+                    "duplicate" => self.dispatch_cmd(NotesCmd::DuplicateNote, window, cx),
+                    "trash" | "move-to-trash" => {
+                        self.dispatch_cmd(NotesCmd::MoveToTrash, window, cx)
+                    }
+                    "restore" | "restore-from-trash" => {
+                        self.dispatch_cmd(NotesCmd::RestoreFromTrash, window, cx)
+                    }
+                    "empty-trash" => self.dispatch_cmd(NotesCmd::EmptyTrash, window, cx),
+                    "confirm-empty-trash" => {
+                        if self.confirm_empty_trash {
+                            self.confirm_empty_trash_action(cx);
+                            cx.notify();
+                        }
+                    }
+                    "cancel-empty-trash" => {
+                        self.cancel_empty_trash();
+                        cx.notify();
+                    }
+                    "format-bold" => self.dispatch_cmd(NotesCmd::FormatBold, window, cx),
+                    "format-italic" => self.dispatch_cmd(NotesCmd::FormatItalic, window, cx),
+                    "format-code" => self.dispatch_cmd(NotesCmd::FormatCode, window, cx),
+                    "format-heading" => self.dispatch_cmd(NotesCmd::FormatHeading, window, cx),
+                    "format-checklist" => self.dispatch_cmd(NotesCmd::FormatChecklist, window, cx),
+                    "format-bullet" => self.dispatch_cmd(NotesCmd::FormatBullet, window, cx),
+                    "format-code-block" => self.dispatch_cmd(NotesCmd::FormatCodeBlock, window, cx),
+                    "view-edit" => {
+                        self.dispatch_cmd(NotesCmd::SetViewMode(ViewMode::Edit), window, cx)
+                    }
+                    "view-split" => {
+                        self.dispatch_cmd(NotesCmd::SetViewMode(ViewMode::Split), window, cx)
+                    }
+                    "view-preview" => {
+                        self.dispatch_cmd(NotesCmd::SetViewMode(ViewMode::Preview), window, cx)
+                    }
+                    "toggle-sidebar" => self.dispatch_cmd(NotesCmd::ToggleSidebar, window, cx),
+                    "filter-all" => {
+                        self.filter = FolderFilter::AllNotes;
+                        self.list_scroll.offset = 0;
+                        cx.notify();
+                    }
+                    "filter-pinned" => {
+                        self.filter = FolderFilter::Pinned;
+                        self.list_scroll.offset = 0;
+                        cx.notify();
+                    }
+                    "filter-trash" => {
+                        self.filter = FolderFilter::Trash;
+                        self.list_scroll.offset = 0;
+                        if let Some(first) = self.filtered_notes().into_iter().next() {
+                            self.open_note_meta(first, cx);
+                        }
+                        cx.notify();
+                    }
+                    "focus-search" => self.dispatch_cmd(NotesCmd::FocusSearch, window, cx),
+                    "clear-search" => {
+                        self.search_query.clear();
+                        self.search_selected_all = false;
+                        self.list_scroll.offset = 0;
+                        cx.notify();
+                    }
+                    "undo" => self.dispatch_cmd(NotesCmd::Undo, window, cx),
+                    "redo" => self.dispatch_cmd(NotesCmd::Redo, window, cx),
+                    "select-all" => self.dispatch_cmd(NotesCmd::SelectAll, window, cx),
+                    "copy" => self.dispatch_cmd(NotesCmd::Copy, window, cx),
+                    "copy-note" => self.dispatch_cmd(NotesCmd::CopyNote, window, cx),
+                    "copy-html" => self.dispatch_cmd(NotesCmd::CopyAsHtml, window, cx),
+                    "quit" => self.dispatch_cmd(NotesCmd::Quit, window, cx),
+                    _ => {
+                        if let Some(rest) = lower.strip_prefix("toggle-checklist ") {
+                            if let Ok(line_idx) = rest.trim().parse::<usize>()
+                                && self.active_is_editable()
+                            {
+                                let current = self.editor.text();
+                                if let Some(updated) = toggle_checklist_line(&current, line_idx) {
+                                    self.editor.replace_content_preserving_undo(&updated);
+                                    let _ = self.flush_active_save_sync();
+                                    cx.notify();
+                                }
+                            }
+                        } else if let Some(rest) = trimmed.strip_prefix("filter-folder ") {
+                            self.filter = FolderFilter::Folder(rest.trim().to_string());
+                            self.list_scroll.offset = 0;
+                            cx.notify();
+                        } else if let Some(rest) = trimmed.strip_prefix("filter-tag ") {
+                            self.filter = FolderFilter::Tag(
+                                rest.trim().trim_start_matches('#').to_ascii_lowercase(),
+                            );
+                            self.list_scroll.offset = 0;
+                            cx.notify();
+                        } else if let Some(rest) = trimmed.strip_prefix("search ") {
+                            self.search_focused = true;
+                            self.search_query = sanitize_display_text(rest.trim());
+                            self.search_selected_all = false;
+                            self.list_scroll.offset = 0;
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key_lower = event.keystroke.key.to_ascii_lowercase();
         let key = key_lower.as_str();
         let mods = event.keystroke.modifiers;
-        let cmd_mod = mods.alt || mods.control || mods.platform;
+        let cmd_mod = is_cmd_modifier(mods);
+
+        // 0. Empty Trash confirmation modal capture
+        if self.confirm_empty_trash {
+            match key {
+                "escape" => self.cancel_empty_trash(),
+                "enter" | "return" => self.confirm_empty_trash_action(cx),
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
 
         // 1. Modal dialog input capture
         if self.new_folder_dialog.is_some() {
+            if cmd_mod {
+                match key {
+                    "v" => {
+                        if let Some(item) = cx.read_from_clipboard()
+                            && let Some(txt) = item.text()
+                            && txt.len() <= MAX_CLIPBOARD_PASTE_BYTES
+                            && let Some(d) = self.new_folder_dialog.as_mut()
+                        {
+                            if d.selected_all {
+                                d.name.clear();
+                                d.selected_all = false;
+                            }
+                            let remaining = 48usize.saturating_sub(d.name.chars().count());
+                            for ch in sanitize_display_text(&txt).chars().take(remaining) {
+                                d.name.push(ch);
+                            }
+                            d.error = None;
+                        }
+                    }
+                    "c" => {
+                        if let Some(d) = self.new_folder_dialog.as_ref()
+                            && !d.name.is_empty()
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(d.name.clone()));
+                        }
+                    }
+                    "x" => {
+                        if let Some(d) = self.new_folder_dialog.as_mut()
+                            && !d.name.is_empty()
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(d.name.clone()));
+                            d.name.clear();
+                            d.error = None;
+                            d.selected_all = false;
+                        }
+                    }
+                    "a" => {
+                        if let Some(d) = self.new_folder_dialog.as_mut() {
+                            d.selected_all = !d.name.is_empty();
+                        }
+                    }
+                    "backspace" => {
+                        if let Some(d) = self.new_folder_dialog.as_mut() {
+                            d.name.clear();
+                            d.error = None;
+                            d.selected_all = false;
+                        }
+                    }
+                    _ => {}
+                }
+                cx.notify();
+                return;
+            }
             match key {
                 "escape" => {
                     self.new_folder_dialog = None;
@@ -1375,23 +1761,37 @@ impl NotesView {
                 }
                 "backspace" => {
                     if let Some(d) = self.new_folder_dialog.as_mut() {
-                        d.name.pop();
+                        if d.selected_all {
+                            d.name.clear();
+                            d.selected_all = false;
+                        } else {
+                            d.name.pop();
+                        }
                         d.error = None;
                     }
                 }
-                _ if !cmd_mod => {
+                _ => {
                     if let Some(ref kc) = event.keystroke.key_char
                         && let Some(d) = self.new_folder_dialog.as_mut()
                     {
-                        for ch in kc.chars() {
-                            if !is_unsafe_display_char(ch) && d.name.chars().count() < 48 {
-                                d.name.push(ch);
-                                d.error = None;
+                        let clean: Vec<char> = kc
+                            .chars()
+                            .filter(|&ch| !is_unsafe_display_char(ch))
+                            .collect();
+                        if !clean.is_empty() {
+                            if d.selected_all {
+                                d.name.clear();
+                                d.selected_all = false;
+                            }
+                            for ch in clean {
+                                if d.name.chars().count() < 48 {
+                                    d.name.push(ch);
+                                    d.error = None;
+                                }
                             }
                         }
                     }
                 }
-                _ => {}
             }
             cx.notify();
             return;
@@ -1409,8 +1809,10 @@ impl NotesView {
             } else if self.search_focused {
                 if !self.search_query.is_empty() {
                     self.search_query.clear();
+                    self.search_selected_all = false;
                 } else {
                     self.search_focused = false;
+                    self.search_selected_all = false;
                 }
             } else if self.editor.has_selection() {
                 self.editor.clear_selection();
@@ -1423,6 +1825,8 @@ impl NotesView {
 
         // 3. Search input intercepts search-scoped shortcuts BEFORE global note-mutating shortcuts
         if self.search_focused {
+            self.menu_bar.close();
+            self.open_submenu = None;
             if cmd_mod {
                 match key {
                     "q" => {
@@ -1430,11 +1834,32 @@ impl NotesView {
                         return;
                     }
                     "f" => return,
+                    "a" => {
+                        self.search_selected_all = !self.search_query.is_empty();
+                        cx.notify();
+                        return;
+                    }
+                    "x" => {
+                        if !self.search_query.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                self.search_query.clone(),
+                            ));
+                            self.search_query.clear();
+                            self.search_selected_all = false;
+                            self.list_scroll.offset = 0;
+                            cx.notify();
+                        }
+                        return;
+                    }
                     "v" => {
                         if let Some(item) = cx.read_from_clipboard()
                             && let Some(txt) = item.text()
                             && txt.len() <= MAX_CLIPBOARD_PASTE_BYTES
                         {
+                            if self.search_selected_all {
+                                self.search_query.clear();
+                                self.search_selected_all = false;
+                            }
                             let remaining = 80usize.saturating_sub(self.search_query.chars().count());
                             for ch in sanitize_display_text(&txt).chars().take(remaining) {
                                 self.search_query.push(ch);
@@ -1454,6 +1879,7 @@ impl NotesView {
                     }
                     "backspace" => {
                         self.search_query.clear();
+                        self.search_selected_all = false;
                         self.list_scroll.offset = 0;
                         cx.notify();
                         return;
@@ -1463,22 +1889,37 @@ impl NotesView {
             }
             match key {
                 "backspace" => {
-                    self.search_query.pop();
+                    if self.search_selected_all {
+                        self.search_query.clear();
+                        self.search_selected_all = false;
+                    } else {
+                        self.search_query.pop();
+                    }
                     self.list_scroll.offset = 0;
                 }
                 "enter" | "return" => {
                     self.search_focused = false;
+                    self.search_selected_all = false;
                     if let Some(first) = self.filtered_notes().into_iter().next() {
                         self.open_note_meta(first, cx);
                     }
                 }
                 _ => {
                     if let Some(ref kc) = event.keystroke.key_char {
-                        for ch in kc.chars() {
-                            if !is_unsafe_display_char(ch) && self.search_query.chars().count() < 80
-                            {
-                                self.search_query.push(ch);
-                                self.list_scroll.offset = 0;
+                        let clean: Vec<char> = kc
+                            .chars()
+                            .filter(|&ch| !is_unsafe_display_char(ch))
+                            .collect();
+                        if !clean.is_empty() {
+                            if self.search_selected_all {
+                                self.search_query.clear();
+                                self.search_selected_all = false;
+                            }
+                            for ch in clean {
+                                if self.search_query.chars().count() < 80 {
+                                    self.search_query.push(ch);
+                                    self.list_scroll.offset = 0;
+                                }
                             }
                         }
                     }
@@ -1527,6 +1968,8 @@ impl NotesView {
             return;
         }
 
+        self.menu_bar.close();
+        self.open_submenu = None;
         self.context_menu = None;
         self.selected_preview_block = None;
 
@@ -1805,6 +2248,7 @@ impl Render for NotesView {
         });
         let context_menu_overlay = self.render_context_menu(vp_w, vp_h, cx);
         let dialog_overlay = self.render_new_folder_dialog(pal, s, cx);
+        let empty_trash_overlay = self.render_empty_trash_dialog(pal, s, cx);
 
         div()
             .size_full()
@@ -1834,6 +2278,7 @@ impl Render for NotesView {
             .children(backdrop)
             .children(context_menu_overlay)
             .children(dialog_overlay)
+            .children(empty_trash_overlay)
     }
 }
 
@@ -2221,9 +2666,11 @@ impl NotesView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.clear_transient_state();
                                 this.search_focused = false;
+                                this.search_selected_all = false;
                                 this.new_folder_dialog = Some(NewFolderDialog {
                                     name: String::new(),
                                     error: None,
+                                    selected_all: false,
                                 });
                                 cx.notify();
                             }))
@@ -2348,13 +2795,58 @@ impl NotesView {
         filtered: &[NoteMeta],
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let show_trash_header = self.filter == FolderFilter::Trash && !filtered.is_empty();
+        let trash_header_h = if show_trash_header {
+            (34.0 * s).round()
+        } else {
+            0.0
+        };
+        let list_body_h = (height - trash_header_h).max(80.0);
         let card_h = (74.0 * s).round();
         let pad_v = (12.0 * s).round();
         let card_step = card_h + (2.0 * s).round();
-        let visible_cards = (((height - pad_v).max(card_h) / card_step).floor() as usize).max(1);
+        let visible_cards =
+            (((list_body_h - pad_v).max(card_h) / card_step).floor() as usize).max(1);
         self.list_scroll.update_bounds(filtered.len(), visible_cards);
         let start = self.list_scroll.offset;
         let end = (start + visible_cards + 1).min(filtered.len());
+
+        let trash_header = show_trash_header.then(|| {
+            div()
+                .w_full()
+                .h(px(trash_header_h))
+                .flex_shrink_0()
+                .px(px((10.0 * s).round()))
+                .bg(rgb(pal.trash_banner_bg))
+                .border_b_1()
+                .border_color(rgb(pal.border))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_xs()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(pal.danger))
+                        .child(self.catalog.tr("Trash").to_string()),
+                )
+                .child(
+                    div()
+                        .id("btn-empty-trash-header")
+                        .px(px((8.0 * s).round()))
+                        .py(px((3.0 * s).round()))
+                        .rounded(px((5.0 * s).round()))
+                        .bg(rgb(pal.danger))
+                        .text_color(rgb(0xFFFFFF))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.request_empty_trash();
+                            cx.notify();
+                        }))
+                        .child(self.catalog.tr("Empty Trash").to_string()),
+                )
+        });
 
         let active_path = self.active_note.as_ref().map(|n| n.path.clone());
         let mut cards: Vec<gpui::AnyElement> = Vec::new();
@@ -2516,7 +3008,7 @@ impl NotesView {
         let scrollbar = self.build_pane_scrollbar(
             DragTarget::List,
             &self.list_scroll,
-            height,
+            list_body_h,
             cx,
         );
 
@@ -2529,27 +3021,37 @@ impl NotesView {
             .border_r_1()
             .border_color(rgb(pal.border))
             .flex()
+            .flex_col()
             .overflow_hidden()
-            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                let d = scroll_delta_lines(&ev.delta);
-                if d != 0 {
-                    this.list_scroll.scroll_by(d);
-                    cx.notify();
-                }
-            }))
+            .children(trash_header)
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(0.0))
-                    .h_full()
-                    .p(px((6.0 * s).round()))
+                    .w_full()
+                    .min_h(px(0.0))
                     .flex()
-                    .flex_col()
-                    .gap(px((2.0 * s).round()))
                     .overflow_hidden()
-                    .children(cards),
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                        let d = scroll_delta_lines(&ev.delta);
+                        if d != 0 {
+                            this.list_scroll.scroll_by(d);
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .p(px((6.0 * s).round()))
+                            .flex()
+                            .flex_col()
+                            .gap(px((2.0 * s).round()))
+                            .overflow_hidden()
+                            .children(cards),
+                    )
+                    .child(scrollbar),
             )
-            .child(scrollbar)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2605,19 +3107,41 @@ impl NotesView {
                 )
                 .child(
                     div()
-                        .id("btn-restore-trash")
-                        .px(px((10.0 * s).round()))
-                        .py(px((4.0 * s).round()))
-                        .rounded(px((5.0 * s).round()))
-                        .bg(rgb(pal.accent))
-                        .text_color(rgb(0xFFFFFF))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.restore_active_from_trash(cx);
-                            cx.notify();
-                        }))
-                        .child(self.catalog.tr("Restore").to_string()),
+                        .flex()
+                        .items_center()
+                        .gap(px((6.0 * s).round()))
+                        .child(
+                            div()
+                                .id("btn-restore-trash")
+                                .px(px((10.0 * s).round()))
+                                .py(px((4.0 * s).round()))
+                                .rounded(px((5.0 * s).round()))
+                                .bg(rgb(pal.accent))
+                                .text_color(rgb(0xFFFFFF))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.restore_active_from_trash(cx);
+                                    cx.notify();
+                                }))
+                                .child(self.catalog.tr("Restore").to_string()),
+                        )
+                        .child(
+                            div()
+                                .id("btn-empty-trash-banner")
+                                .px(px((10.0 * s).round()))
+                                .py(px((4.0 * s).round()))
+                                .rounded(px((5.0 * s).round()))
+                                .bg(rgb(pal.danger))
+                                .text_color(rgb(0xFFFFFF))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request_empty_trash();
+                                    cx.notify();
+                                }))
+                                .child(self.catalog.tr("Empty Trash").to_string()),
+                        ),
                 )
         });
 
@@ -3613,13 +4137,36 @@ impl NotesView {
                             .into_any_element(),
                     );
                 }
-                MdSpan::Link { label, .. } => out.push(
-                    div()
-                        .text_color(rgb(pal.tag_fg))
-                        .underline()
-                        .child(sanitize_display_text(label))
-                        .into_any_element(),
-                ),
+                MdSpan::Link { label, url } => {
+                    let clean_label = sanitize_display_text(label);
+                    if is_safe_link_url(url) {
+                        let link_url = url.trim().to_string();
+                        out.push(
+                            div()
+                                .id(SharedString::from(format!("md-link-{block_id}-{i}")))
+                                .text_color(rgb(pal.tag_fg))
+                                .underline()
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_markdown_link(&link_url, cx);
+                                    cx.notify();
+                                }))
+                                .child(clean_label)
+                                .into_any_element(),
+                        );
+                    } else {
+                        out.push(
+                            div()
+                                .text_color(rgb(pal.muted))
+                                .child(clean_label)
+                                .into_any_element(),
+                        );
+                    }
+                }
             }
         }
         out
@@ -3986,6 +4533,98 @@ impl NotesView {
             },
         ))
     }
+
+    fn render_empty_trash_dialog(
+        &self,
+        pal: NotesPalette,
+        s: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        if !self.confirm_empty_trash {
+            return None;
+        }
+        let trash_count = self.notes.iter().filter(|n| n.in_trash).count();
+        let unit = if trash_count == 1 {
+            self.catalog.tr("note")
+        } else {
+            self.catalog.tr("notes")
+        };
+        let body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px((6.0 * s).round()))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(pal.danger))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("{trash_count} {unit}")),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(pal.muted))
+                    .child(
+                        self.catalog
+                            .tr("Permanently delete all notes in Trash? This cannot be undone.")
+                            .to_string(),
+                    ),
+            );
+
+        let spec = DialogSpec::new(self.catalog.tr("Empty Trash?"))
+            .action(DialogAction::standard(self.catalog.tr("Cancel")))
+            .action(DialogAction::primary(self.catalog.tr("Empty Trash")));
+
+        let ent = cx.entity().clone();
+        Some(renku_dialog_modal_animated(
+            "confirm-empty-trash-modal",
+            &self.theme,
+            &spec,
+            body,
+            move |action_idx, _ev, _win, cx| {
+                ent.update(cx, |this, cx| {
+                    if action_idx == 1 {
+                        this.confirm_empty_trash_action(cx);
+                    } else {
+                        this.cancel_empty_trash();
+                    }
+                    cx.notify();
+                });
+            },
+        ))
+    }
+}
+
+fn is_cmd_modifier_for_os(mods: gpui::Modifiers, is_haiku: bool) -> bool {
+    if is_haiku {
+        mods.platform || mods.control
+    } else {
+        mods.alt || mods.control || mods.platform
+    }
+}
+
+fn is_cmd_modifier(mods: gpui::Modifiers) -> bool {
+    is_cmd_modifier_for_os(mods, cfg!(target_os = "haiku"))
+}
+
+fn spawn_open_url(url: &str) -> bool {
+    if !is_safe_link_url(url) {
+        return false;
+    }
+    let candidates = [Path::new("/boot/system/bin/open"), Path::new("/bin/open")];
+    for bin in candidates {
+        if is_regular_file_nofollow(bin) {
+            return std::process::Command::new(bin)
+                .arg(url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok();
+        }
+    }
+    false
 }
 
 enum SidebarRow {
@@ -4219,5 +4858,928 @@ mod tests {
         );
         assert_eq!(truncate_ellipsis("short", 10), "short");
         assert_eq!(truncate_ellipsis("abcdefghij", 6), "abcde…");
+    }
+
+    use gpui::{
+        Application, Bounds, Keystroke, Modifiers, PlatformInput, Point, WindowBounds,
+        WindowOptions, size,
+    };
+    use gpui_renku::RenkuPlatform;
+
+    fn mouse_down(button: MouseButton, x: f32, y: f32) -> PlatformInput {
+        PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position: Point::new(px(x), px(y)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        })
+    }
+
+    fn mouse_up(button: MouseButton, x: f32, y: f32) -> PlatformInput {
+        PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position: Point::new(px(x), px(y)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        })
+    }
+
+    fn key_down(key: &str) -> PlatformInput {
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: key.to_string(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        })
+    }
+
+    fn key_char(ch: &str) -> PlatformInput {
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers::default(),
+                key: ch.to_string(),
+                key_char: Some(ch.to_string()),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        })
+    }
+
+    fn cmd_key(key: &str, shift: bool) -> PlatformInput {
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers: Modifiers {
+                    alt: true,
+                    shift,
+                    ..Default::default()
+                },
+                key: key.to_string(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        })
+    }
+
+    fn click_at(
+        cx: &mut gpui::AsyncApp,
+        win: gpui::AnyWindowHandle,
+        x: f32,
+        y: f32,
+    ) {
+        let _ = cx.update_window(win, |_, window, cx| {
+            window.dispatch_event(mouse_down(MouseButton::Left, x, y), cx);
+            window.dispatch_event(mouse_up(MouseButton::Left, x, y), cx);
+        });
+    }
+
+    fn make_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "renku_notes_{tag}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn headless_note_crud_formatting_pin_trash_restore_and_empty_trash_confirmation() {
+        let tmp = make_test_dir("crud_trash");
+        std::fs::write(tmp.join("Seed.md"), "# Seed Note\nInitial body\n").unwrap();
+
+        let platform = RenkuPlatform::new_headless_software(2);
+        let vault = tmp.clone();
+        let tmp_check = tmp.clone();
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1140.0), px(720.0)), cx);
+            let passed_win = passed_app.clone();
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    let cfg = NotesLaunchConfig {
+                        vault_dir: vault,
+                        initial_file: None,
+                        initial_view: ViewMode::Split,
+                        e2e_actions_path: None,
+                        headless: true,
+                    };
+                    cx.new(|cx| NotesView::new(theme, catalog, cfg, window, cx))
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+
+                let menu_h = renku_menu_bar_height(&HaikuTheme::light());
+                draw(cx);
+
+                // 1. New Note via Alt+N
+                dispatch(cx, cmd_key("n", false));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.notes.len(), 2);
+                });
+
+                // 2. New Note via clicking btn-new-note in toolbar
+                draw(cx);
+                click_at(cx, any_win, 48.0, menu_h + 21.0);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.notes.len(), 3, "btn-new-note click should create a note");
+                });
+
+                // 3. Type Markdown and exercise all 7 formatting actions (shortcuts + toolbar chips)
+                dispatch(cx, key_down("enter"));
+                for ch in ["H", "i"] {
+                    dispatch(cx, key_char(ch));
+                }
+                dispatch(cx, key_down("enter"));
+                dispatch(cx, cmd_key("b", false)); // Bold (selects "bold")
+                dispatch(cx, key_down("end"));
+                dispatch(cx, key_down("enter"));
+                dispatch(cx, cmd_key("i", false)); // Italic (selects "italic")
+                dispatch(cx, key_down("end"));
+                dispatch(cx, key_down("enter"));
+                dispatch(cx, cmd_key("k", false)); // Inline Code (selects "code")
+                dispatch(cx, key_down("end"));
+                dispatch(cx, key_down("enter"));
+                dispatch(cx, cmd_key("h", false)); // Heading H2
+                dispatch(cx, key_char("S"));
+                dispatch(cx, key_down("enter"));
+                dispatch(cx, cmd_key("l", false)); // Checklist
+                dispatch(cx, key_char("T"));
+                dispatch(cx, key_down("enter"));
+                let _ = handle.update(cx, |view, win, cx| {
+                    // Smart enter continued checklist "- [ ] "; clear line before bullet
+                    view.editor.lines[view.editor.cursor_line].clear();
+                    view.editor.cursor_col = 0;
+                    view.dispatch_cmd(NotesCmd::FormatBullet, win, cx);
+                    view.editor.insert_str("Item");
+                    view.editor.insert_newline_smart();
+                    view.editor.lines[view.editor.cursor_line].clear();
+                    view.editor.cursor_col = 0;
+                    view.dispatch_cmd(NotesCmd::FormatCodeBlock, win, cx);
+                    assert!(view.flush_active_save_sync().is_ok());
+                });
+                let active_path = handle
+                    .update(cx, |view, _, _| {
+                        let txt = view.editor.text();
+                        assert!(txt.contains("**bold**"), "Bold missing: {txt}");
+                        assert!(txt.contains("*italic*"), "Italic missing: {txt}");
+                        assert!(txt.contains("`code`"), "Inline code missing: {txt}");
+                        assert!(txt.contains("## S"), "H2 missing: {txt}");
+                        assert!(txt.contains("- [ ] T"), "Checklist missing: {txt}");
+                        assert!(txt.contains("- Item"), "Bullet missing: {txt}");
+                        assert!(txt.contains("```"), "Code block missing: {txt}");
+                        view.active_note.as_ref().unwrap().path.clone()
+                    })
+                    .unwrap();
+                let disk_md = std::fs::read_to_string(&active_path).unwrap();
+                assert!(disk_md.contains("**bold**"));
+                assert!(disk_md.contains("- [ ] T"));
+
+                // Also click formatting chip fmt-bold directly in editor format bar
+                draw(cx);
+                click_at(cx, any_win, 462.0, menu_h + 42.0 + 15.0);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(view.editor.text().matches("**bold**").count() >= 2);
+                });
+
+                // 4. Duplicate Note
+                let _ = handle.update(cx, |view, win, cx| {
+                    view.dispatch_cmd(NotesCmd::DuplicateNote, win, cx);
+                    assert_eq!(view.notes.len(), 4);
+                });
+
+                // 5. Pin & Unpin + verify .renku-notes-meta.json persistence
+                let _ = handle.update(cx, |view, win, cx| {
+                    view.dispatch_cmd(NotesCmd::TogglePin, win, cx);
+                    assert!(view.active_note.as_ref().unwrap().pinned);
+                    view.drain_io_queue();
+                });
+                let meta_json =
+                    std::fs::read_to_string(tmp_check.join(".renku-notes-meta.json")).unwrap();
+                assert!(meta_json.contains("\"pinned\""));
+                let _ = handle.update(cx, |view, win, cx| {
+                    view.dispatch_cmd(NotesCmd::TogglePin, win, cx);
+                    assert!(!view.active_note.as_ref().unwrap().pinned);
+                    view.drain_io_queue();
+                });
+
+                // 6. Move to Trash via Alt+Backspace
+                dispatch(cx, cmd_key("backspace", false));
+                let trashed_path = handle
+                    .update(cx, |view, _, cx| {
+                        let trashed: Vec<_> =
+                            view.notes.iter().filter(|n| n.in_trash).cloned().collect();
+                        assert_eq!(trashed.len(), 1);
+                        assert!(trashed[0].path.exists());
+                        view.filter = FolderFilter::Trash;
+                        view.open_note_meta(trashed[0].clone(), cx);
+                        trashed[0].path.clone()
+                    })
+                    .unwrap();
+
+                // 7. Trash banner Restore button restores note out of .Trash
+                draw(cx);
+                // In 1140px window, Restore is just left of Empty Trash in trash banner
+                click_at(cx, any_win, 1005.0, menu_h + 42.0 + 18.0);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(
+                        !view.notes.iter().any(|n| n.in_trash),
+                        "Trash banner Restore button should restore note"
+                    );
+                    assert!(!trashed_path.exists());
+                });
+
+                // 8. Move to Trash again -> test Empty Trash confirmation (Cancel preserves, Confirm empties)
+                dispatch(cx, cmd_key("backspace", false));
+                let trashed_again = handle
+                    .update(cx, |view, _, cx| {
+                        let t = view.notes.iter().find(|n| n.in_trash).cloned().unwrap();
+                        view.filter = FolderFilter::Trash;
+                        view.open_note_meta(t.clone(), cx);
+                        t.path
+                    })
+                    .unwrap();
+                assert!(trashed_again.exists());
+
+                // Open confirmation modal via NotesCmd::EmptyTrash
+                let _ = handle.update(cx, |view, win, cx| {
+                    view.dispatch_cmd(NotesCmd::EmptyTrash, win, cx);
+                    assert!(view.confirm_empty_trash);
+                });
+                assert!(trashed_again.exists(), "EmptyTrash must NOT delete before confirm");
+
+                // Escape cancels confirmation and preserves trashed note
+                draw(cx);
+                dispatch(cx, key_down("escape"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(!view.confirm_empty_trash);
+                    assert!(view.notes.iter().any(|n| n.in_trash));
+                });
+                assert!(trashed_again.exists(), "Cancel/Esc must preserve trashed notes");
+
+                // Click Empty Trash button in Trash banner -> opens confirmation -> Enter confirms
+                draw(cx);
+                click_at(cx, any_win, 1085.0, menu_h + 42.0 + 18.0);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(
+                        view.confirm_empty_trash,
+                        "Trash banner Empty Trash button must open confirmation modal"
+                    );
+                });
+                assert!(trashed_again.exists());
+                dispatch(cx, key_down("enter"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(!view.confirm_empty_trash);
+                    assert!(!view.notes.iter().any(|n| n.in_trash));
+                });
+                assert!(
+                    !trashed_again.exists(),
+                    "Confirm/Enter must permanently empty .Trash on disk"
+                );
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(passed.get());
+    }
+
+    #[test]
+    fn headless_new_folder_modal_sidebar_filters_and_view_modes() {
+        let tmp = make_test_dir("folders_views");
+        std::fs::create_dir_all(tmp.join("Work")).unwrap();
+        std::fs::create_dir_all(tmp.join(".Trash")).unwrap();
+        std::fs::write(tmp.join("Alpha.md"), "# Alpha\nTagged #alpha\n").unwrap();
+        std::fs::write(tmp.join("Work/Beta.md"), "# Beta\nIn Work #work\n").unwrap();
+        std::fs::write(tmp.join(".Trash/Old.md"), "# Old\nTrashed\n").unwrap();
+        std::fs::write(
+            tmp.join(".renku-notes-meta.json"),
+            r#"{"pinned":["Alpha.md"],"trash_origin":{"Old.md":"Old.md"}}"#,
+        )
+        .unwrap();
+
+        let platform = RenkuPlatform::new_headless_software(2);
+        let vault = tmp.clone();
+        let tmp_check = tmp.clone();
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1140.0), px(720.0)), cx);
+            let passed_win = passed_app.clone();
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    let cfg = NotesLaunchConfig {
+                        vault_dir: vault,
+                        initial_file: None,
+                        initial_view: ViewMode::Split,
+                        e2e_actions_path: None,
+                        headless: true,
+                    };
+                    cx.new(|cx| NotesView::new(theme, catalog, cfg, window, cx))
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+
+                let menu_h = renku_menu_bar_height(&HaikuTheme::light());
+                draw(cx);
+
+                // 1. Alt+Shift+N opens New Folder modal: empty submit shows error
+                dispatch(cx, cmd_key("n", true));
+                dispatch(cx, key_down("enter"));
+                let _ = handle.update(cx, |view, _, _| {
+                    let dlg = view.new_folder_dialog.as_ref().unwrap();
+                    assert!(dlg.error.is_some(), "empty folder name must show error");
+                });
+
+                // Invalid name ".." shows error
+                dispatch(cx, key_char("."));
+                dispatch(cx, key_char("."));
+                dispatch(cx, key_down("enter"));
+                let _ = handle.update(cx, |view, _, _| {
+                    let dlg = view.new_folder_dialog.as_ref().unwrap();
+                    assert!(dlg.error.is_some(), "'..' folder name must show error");
+                });
+
+                // Alt+A + Alt+V sanitized paste into NewFolderDialog
+                let _ = handle.update(cx, |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        "Pasted\x1b[31m\u{202E}Dir".to_string(),
+                    ));
+                });
+                dispatch(cx, cmd_key("a", false));
+                dispatch(cx, cmd_key("v", false));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(
+                        view.new_folder_dialog.as_ref().unwrap().name,
+                        "PastedDir"
+                    );
+                });
+
+                // Escape cancels modal without creating folder
+                dispatch(cx, key_down("escape"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(view.new_folder_dialog.is_none());
+                });
+                assert!(!tmp_check.join("PastedDir").exists());
+
+                // 2. Click btn-sidebar-new-folder in sidebar (row 4 right side), create "Ideas"
+                draw(cx);
+                let row4_y = menu_h + 42.0 + 6.0 + 4.0 * 30.0 + 14.0;
+                click_at(cx, any_win, 148.0, row4_y);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(
+                        view.new_folder_dialog.is_some(),
+                        "btn-sidebar-new-folder click should open modal"
+                    );
+                });
+                for ch in ["I", "d", "e", "a", "s"] {
+                    dispatch(cx, key_char(ch));
+                }
+                dispatch(cx, key_down("enter"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(view.new_folder_dialog.is_none());
+                    assert_eq!(view.filter, FolderFilter::Folder("Ideas".to_string()));
+                    assert!(view.folders.iter().any(|f| f == "Ideas"));
+                });
+                assert!(tmp_check.join("Ideas").is_dir());
+
+                // 3. Sidebar filter switching: All / Pinned / Trash / Folder / #Tag
+                draw(cx);
+                let row1_y = menu_h + 42.0 + 6.0 + 1.0 * 30.0 + 14.0; // All Notes
+                let row2_y = menu_h + 42.0 + 6.0 + 2.0 * 30.0 + 14.0; // Pinned
+                let row3_y = menu_h + 42.0 + 6.0 + 3.0 * 30.0 + 14.0; // Trash
+                click_at(cx, any_win, 60.0, row1_y);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.filter, FolderFilter::AllNotes);
+                    assert_eq!(view.filtered_notes().len(), 2);
+                });
+                click_at(cx, any_win, 60.0, row2_y);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.filter, FolderFilter::Pinned);
+                    assert_eq!(view.filtered_notes().len(), 1);
+                    assert_eq!(view.filtered_notes()[0].title, "Alpha");
+                });
+                click_at(cx, any_win, 60.0, row3_y);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.filter, FolderFilter::Trash);
+                    assert_eq!(view.filtered_notes().len(), 1);
+                    assert_eq!(view.filtered_notes()[0].title, "Old");
+                });
+                // Folder and #Tag filters
+                let _ = handle.update(cx, |view, _, _| {
+                    view.filter = FolderFilter::Folder("Work".to_string());
+                    assert_eq!(view.filtered_notes().len(), 1);
+                    assert_eq!(view.filtered_notes()[0].title, "Beta");
+                    view.filter = FolderFilter::Tag("alpha".to_string());
+                    assert_eq!(view.filtered_notes().len(), 1);
+                    assert_eq!(view.filtered_notes()[0].title, "Alpha");
+                });
+
+                // 4. View modes (Edit / Split / Preview) & ToggleSidebar
+                dispatch(cx, cmd_key("1", false));
+                draw(cx);
+                let _ = handle.update(cx, |v, _, _| assert_eq!(v.view_mode, ViewMode::Edit));
+                dispatch(cx, cmd_key("2", false));
+                draw(cx);
+                let _ = handle.update(cx, |v, _, _| assert_eq!(v.view_mode, ViewMode::Split));
+                dispatch(cx, cmd_key("3", false));
+                draw(cx);
+                let _ = handle.update(cx, |v, _, _| assert_eq!(v.view_mode, ViewMode::Preview));
+                let _ = handle.update(cx, |v, win, cx| {
+                    assert!(v.show_sidebar);
+                    v.dispatch_cmd(NotesCmd::ToggleSidebar, win, cx);
+                    assert!(!v.show_sidebar);
+                });
+                draw(cx);
+                let _ = handle.update(cx, |v, win, cx| {
+                    v.dispatch_cmd(NotesCmd::ToggleSidebar, win, cx);
+                    assert!(v.show_sidebar);
+                });
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(passed.get());
+    }
+
+    #[test]
+    fn headless_preview_checklist_toggle_tag_pill_safe_links_and_code_copy() {
+        let tmp = make_test_dir("preview_interactive");
+        let note_path = tmp.join("Interactive.md");
+        std::fs::write(
+            &note_path,
+            "\
+- [ ] First task
+
+#release
+
+[RenkuOS](https://renkuos.org)
+
+```rust
+fn demo_code() {}
+```
+",
+        )
+        .unwrap();
+
+        let platform = RenkuPlatform::new_headless_software(2);
+        let vault = tmp.clone();
+        let note_check = note_path.clone();
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1140.0), px(720.0)), cx);
+            let passed_win = passed_app.clone();
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    let cfg = NotesLaunchConfig {
+                        vault_dir: vault,
+                        initial_file: Some(note_path),
+                        initial_view: ViewMode::Preview,
+                        e2e_actions_path: None,
+                        headless: true,
+                    };
+                    cx.new(|cx| NotesView::new(theme, catalog, cfg, window, cx))
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+
+                let menu_h = renku_menu_bar_height(&HaikuTheme::light());
+                let preview_x = 196.0 + 248.0 + 16.0;
+                let preview_y = menu_h + 42.0 + 14.0;
+                draw(cx);
+
+                // 1. Click checklist item chk-0-0 in Preview -> mutates .md and saves
+                click_at(cx, any_win, preview_x + 24.0, preview_y + 12.0);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(
+                        view.editor.text().contains("- [x] First task"),
+                        "Checklist click in Preview must toggle checkbox! got: {}",
+                        view.editor.text()
+                    );
+                    assert!(view.flush_active_save_sync().is_ok());
+                });
+                assert!(
+                    std::fs::read_to_string(&note_check)
+                        .unwrap()
+                        .contains("- [x] First task")
+                );
+
+                // 2. Click inline #release tag pill in Preview -> sets FolderFilter::Tag("release")
+                draw(cx);
+                click_at(cx, any_win, preview_x + 24.0, preview_y + 44.0);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(
+                        view.filter,
+                        FolderFilter::Tag("release".to_string()),
+                        "Clicking inline #release tag pill should filter by tag"
+                    );
+                });
+
+                // 3. Click safe link [RenkuOS](https://renkuos.org) in Preview + test unsafe link guard
+                draw(cx);
+                for dy in [76.0, 82.0, 88.0] {
+                    click_at(cx, any_win, preview_x + 24.0, preview_y + dy);
+                }
+                let _ = handle.update(cx, |view, _, cx| {
+                    assert_eq!(
+                        view.last_opened_link.as_deref(),
+                        Some("https://renkuos.org"),
+                        "Clicking safe link should invoke open_markdown_link"
+                    );
+                    assert!(
+                        !view.open_markdown_link("javascript:alert(1)", cx),
+                        "javascript: URL must be blocked"
+                    );
+                    assert!(
+                        !view.open_markdown_link("file:///etc/passwd", cx),
+                        "file: URL must be blocked"
+                    );
+                    assert!(
+                        !view.open_markdown_link("https://evil.com/$(whoami)", cx),
+                        "shell-unsafe URL must be blocked"
+                    );
+                    assert_eq!(
+                        view.last_opened_link.as_deref(),
+                        Some("https://renkuos.org"),
+                        "blocked links must not overwrite last_opened_link"
+                    );
+                    assert!(
+                        view.status_toast
+                            .as_ref()
+                            .is_some_and(|(m, _)| m.contains("Blocked unsafe link"))
+                    );
+                });
+
+                // 4. Click Code Block Copy button in Preview (right side of code block header)
+                draw(cx);
+                // Preview right edge = 1140 - scrollbar(~14) - pad(16) - block_px(4) - hdr_px(10) - half_btn(~22)
+                for dy in [112.0, 120.0, 128.0] {
+                    click_at(cx, any_win, 1072.0, preview_y + dy);
+                }
+                let _ = handle.update(cx, |view, _, cx| {
+                    let clip = cx.read_from_clipboard().and_then(|c| c.text());
+                    assert_eq!(
+                        clip.as_deref(),
+                        Some("fn demo_code() {}"),
+                        "Code Block Copy button should copy code block to clipboard"
+                    );
+                    assert!(
+                        view.status_toast
+                            .as_ref()
+                            .is_some_and(|(m, _)| m.contains("Copied code block"))
+                    );
+                });
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(passed.get());
+    }
+
+    #[test]
+    fn headless_search_box_chords_altgr_menubar_and_context_menus() {
+        // Verify Haiku AltGr modifier rule directly: Alt-only is NOT cmd_mod on Haiku!
+        let alt_only = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let platform_only = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        let ctrl_only = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(!is_cmd_modifier_for_os(alt_only, true));
+        assert!(is_cmd_modifier_for_os(platform_only, true));
+        assert!(is_cmd_modifier_for_os(ctrl_only, true));
+        assert!(is_cmd_modifier_for_os(alt_only, false));
+
+        let tmp = make_test_dir("search_ctx");
+        std::fs::write(tmp.join("Alpha.md"), "# Alpha\nFirst note body\n").unwrap();
+        std::fs::write(tmp.join("Beta.md"), "# Beta\nSecond note body\n").unwrap();
+
+        let platform = RenkuPlatform::new_headless_software(2);
+        let vault = tmp.clone();
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1140.0), px(720.0)), cx);
+            let passed_win = passed_app.clone();
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    let cfg = NotesLaunchConfig {
+                        vault_dir: vault,
+                        initial_file: None,
+                        initial_view: ViewMode::Split,
+                        e2e_actions_path: None,
+                        headless: true,
+                    };
+                    cx.new(|cx| NotesView::new(theme, catalog, cfg, window, cx))
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+
+                let menu_h = renku_menu_bar_height(&HaikuTheme::light());
+                draw(cx);
+
+                // 1. Menu bar open -> typing in editor closes menu bar
+                let _ = handle.update(cx, |v, _, _| {
+                    v.menu_bar.toggle(0);
+                    assert!(v.menu_bar.open_menu.is_some());
+                });
+                dispatch(cx, key_char("Z"));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(
+                        v.menu_bar.open_menu.is_none(),
+                        "Typing in editor must close open menu bar"
+                    );
+                });
+
+                // 2. Search box: Alt+F focuses, typing filters, global shortcuts guarded
+                dispatch(cx, cmd_key("f", false));
+                let _ = handle.update(cx, |v, _, _| assert!(v.search_focused));
+                for ch in ["B", "e", "t", "a"] {
+                    dispatch(cx, key_char(ch));
+                }
+                // Global shortcut Alt+N while search is focused must NOT create a note!
+                dispatch(cx, cmd_key("n", false));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(v.search_query, "Beta");
+                    assert_eq!(v.notes.len(), 2, "Alt+N must be guarded while search is focused");
+                    assert_eq!(v.filtered_notes().len(), 1);
+                });
+
+                // Search Alt+C / Alt+X / Alt+V / Alt+A chords
+                dispatch(cx, cmd_key("c", false));
+                let _ = handle.update(cx, |_, _, cx| {
+                    assert_eq!(
+                        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                        Some("Beta")
+                    );
+                });
+                dispatch(cx, cmd_key("x", false));
+                let _ = handle.update(cx, |v, _, cx| {
+                    assert_eq!(v.search_query, "");
+                    assert_eq!(
+                        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                        Some("Beta")
+                    );
+                });
+                dispatch(cx, cmd_key("v", false));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(v.search_query, "Beta");
+                });
+                dispatch(cx, cmd_key("a", false));
+                dispatch(cx, key_char("A"));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(v.search_query, "A", "Alt+A + type must replace search query");
+                });
+
+                // Click clear-search (×) button inside search box
+                draw(cx);
+                for dx in [322.0, 330.0, 338.0, 346.0] {
+                    click_at(cx, any_win, dx, menu_h + 21.0);
+                }
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(v.search_query, "", "× button must clear search query");
+                    v.search_focused = false;
+                });
+
+                // 3. Context menus: Editor, Preview, NoteCard + Copy/CopyNote/CopyAsHtml/Undo/Redo
+                draw(cx);
+                // Right-click Editor pane
+                dispatch(cx, mouse_down(MouseButton::Right, 550.0, menu_h + 42.0 + 60.0));
+                let _ = handle.update(cx, |v, win, cx| {
+                    assert_eq!(
+                        v.context_menu.map(|c| c.target),
+                        Some(ContextMenuTarget::Editor)
+                    );
+                    let before_undo = v.editor.text();
+                    v.dispatch_cmd(NotesCmd::Undo, win, cx);
+                    assert_ne!(v.editor.text(), before_undo);
+                    v.dispatch_cmd(NotesCmd::Redo, win, cx);
+                    assert_eq!(v.editor.text(), before_undo);
+                });
+
+                // Right-click Preview pane
+                draw(cx);
+                dispatch(cx, mouse_down(MouseButton::Right, 920.0, menu_h + 42.0 + 60.0));
+                let _ = handle.update(cx, |v, win, cx| {
+                    assert_eq!(
+                        v.context_menu.map(|c| c.target),
+                        Some(ContextMenuTarget::Preview)
+                    );
+                    v.dispatch_cmd(NotesCmd::Copy, win, cx);
+                    assert!(cx.read_from_clipboard().and_then(|c| c.text()).is_some());
+                    v.dispatch_cmd(NotesCmd::CopyNote, win, cx);
+                    assert_eq!(
+                        cx.read_from_clipboard().and_then(|c| c.text()),
+                        Some(v.editor.text())
+                    );
+                    v.dispatch_cmd(NotesCmd::CopyAsHtml, win, cx);
+                    let html = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+                    assert!(html.contains("<!doctype html>"));
+                });
+
+                // Right-click NoteCard in note list
+                draw(cx);
+                dispatch(cx, mouse_down(MouseButton::Right, 260.0, menu_h + 42.0 + 40.0));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert_eq!(
+                        v.context_menu.map(|c| c.target),
+                        Some(ContextMenuTarget::NoteCard)
+                    );
+                });
+                dispatch(cx, key_down("escape"));
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(v.context_menu.is_none());
+                });
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(passed.get());
+    }
+
+    #[test]
+    fn headless_e2e_actions_runner_drives_full_gui_workflow() {
+        let tmp = make_test_dir("e2e_runner");
+        let actions_path = tmp.join("flow.actions");
+        let marker_path = tmp.join("state.marker");
+        let script = format!(
+            "\
+cmd new-folder
+type SprintFolder
+key enter
+cmd new-note
+key enter
+cmd format-checklist
+type Ship E2E
+cmd save
+cmd view-preview
+cmd toggle-checklist 1
+cmd pin
+cmd trash
+cmd filter-trash
+cmd empty-trash
+cmd cancel-empty-trash
+cmd restore
+marker {}
+quit
+",
+            marker_path.display()
+        );
+        std::fs::write(&actions_path, script).unwrap();
+
+        let platform = RenkuPlatform::new_headless_software(20);
+        let vault = tmp.clone();
+        let actions = actions_path.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1140.0), px(720.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("en"));
+                    let cfg = NotesLaunchConfig {
+                        vault_dir: vault,
+                        initial_file: None,
+                        initial_view: ViewMode::Split,
+                        e2e_actions_path: Some(actions),
+                        headless: true,
+                    };
+                    cx.new(|cx| NotesView::new(theme, catalog, cfg, window, cx))
+                },
+            )
+            .detach();
+        });
+
+        assert!(tmp.join("SprintFolder").is_dir(), "SprintFolder must be created");
+        let marker = std::fs::read_to_string(&marker_path).expect("marker file must be written");
+        assert!(marker.contains("folders=SprintFolder"), "marker={marker}");
+        assert!(marker.contains("trash=0"), "marker={marker}");
+        assert!(marker.contains("modal=none"), "marker={marker}");
+
+        let md_files: Vec<_> = std::fs::read_dir(tmp.join("SprintFolder"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
+            .collect();
+        assert_eq!(md_files.len(), 1, "restored note must be in SprintFolder");
+        let saved_md = std::fs::read_to_string(&md_files[0]).unwrap();
+        assert!(
+            saved_md.contains("- [x] Ship E2E"),
+            "toggled checklist must persist on disk, got: {saved_md}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

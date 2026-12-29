@@ -5,7 +5,7 @@
 
 mod ui;
 
-use crate::ui::NotesView;
+use crate::ui::{NotesLaunchConfig, NotesView};
 use gpui::{AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use gpui_renku::RenkuPlatform;
 use renku_kit::HaikuTheme;
@@ -14,7 +14,7 @@ use renku_notes::model::{ViewMode, extract_title_and_snippet, safe_ui_scale};
 use renku_notes::storage::{
     default_vault_dir, export_note_html, export_note_markdown, read_note_content,
 };
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 use std::process::ExitCode;
 
 fn print_help() {
@@ -28,6 +28,8 @@ fn print_help() {
     println!("  --export-md <out.md>     Headlessly export --file as Markdown");
     println!("  --dark / --light        Force Dark or Light theme");
     println!("  --locale <locale>       Override locale (en, de, es, fr, ja)");
+    println!("  --headless-frames <N>   Render N software headless frames and exit (1..=300)");
+    println!("  --e2e-actions <path>    Run bounded scripted E2E GUI actions from file");
     println!("  -h, --help              Show this help message");
 }
 
@@ -50,6 +52,8 @@ fn main() -> ExitCode {
     let mut export_md_out: Option<PathBuf> = None;
     let mut force_dark: Option<bool> = None;
     let mut locale_override: Option<String> = None;
+    let mut headless_frames: Option<u32> = None;
+    let mut e2e_actions_path: Option<PathBuf> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -104,6 +108,36 @@ fn main() -> ExitCode {
                 };
                 locale_override = Some(loc);
             }
+            "--headless-frames" => {
+                let Some(v) = args.next() else {
+                    eprintln!("Error: --headless-frames requires a frame count");
+                    return ExitCode::FAILURE;
+                };
+                let Ok(n) = v.parse::<u32>() else {
+                    eprintln!("Error: invalid --headless-frames '{v}'");
+                    return ExitCode::FAILURE;
+                };
+                if n == 0 {
+                    eprintln!("Error: --headless-frames must be >= 1");
+                    return ExitCode::FAILURE;
+                }
+                headless_frames = Some(n.clamp(1, 300));
+            }
+            "--e2e-actions" => {
+                let Some(p) = args.next() else {
+                    eprintln!("Error: --e2e-actions requires a file path");
+                    return ExitCode::FAILURE;
+                };
+                let resolved = resolve_cli_path(&p);
+                if resolved
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+                {
+                    eprintln!("Error: --e2e-actions path must not contain '..'");
+                    return ExitCode::FAILURE;
+                }
+                e2e_actions_path = Some(resolved);
+            }
             other if !other.starts_with('-') => {
                 initial_file = Some(resolve_cli_path(other));
             }
@@ -149,26 +183,29 @@ fn main() -> ExitCode {
     }
 
     let catalog = Catalog::load_for_locale(locale_override.as_deref());
-    let platform = match RenkuPlatform::new(APP_SIGNATURE) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("Failed to initialize RenkuPlatform: {e}");
-            return ExitCode::FAILURE;
+    let platform = if let Some(frames) = headless_frames {
+        RenkuPlatform::new_headless_software(frames)
+    } else {
+        match RenkuPlatform::new(APP_SIGNATURE) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Failed to initialize RenkuPlatform: {e}");
+                return ExitCode::FAILURE;
+            }
         }
     };
 
     Application::with_platform(platform).run(move |cx| {
-        let mut theme = HaikuTheme::from_system();
-        let sys_plain = theme.plain_font_size;
-        let sys_bold = theme.bold_font_size;
-        if let Some(dark) = force_dark {
-            theme = if dark {
-                HaikuTheme::dark()
-            } else {
-                HaikuTheme::light()
-            };
-            theme.plain_font_size = sys_plain;
-            theme.bold_font_size = sys_bold;
+        let mut theme = match force_dark {
+            Some(true) => HaikuTheme::dark(),
+            Some(false) => HaikuTheme::light(),
+            None if headless_frames.is_some() => HaikuTheme::light(),
+            None => HaikuTheme::from_system(),
+        };
+        if headless_frames.is_none() && force_dark.is_some() {
+            let sys = HaikuTheme::from_system();
+            theme.plain_font_size = sys.plain_font_size;
+            theme.bold_font_size = sys.bold_font_size;
         }
         let ui_scale = safe_ui_scale(theme.plain_font_size);
         let (max_w, max_h) = cx
@@ -194,9 +231,16 @@ fn main() -> ExitCode {
             show: true,
             ..Default::default()
         };
+        let cfg = NotesLaunchConfig {
+            vault_dir,
+            initial_file,
+            initial_view,
+            e2e_actions_path,
+            headless: headless_frames.is_some(),
+        };
         cx.open_window(options, move |window, cx| {
             window.set_rem_size(px(16.0 * ui_scale));
-            cx.new(|cx| NotesView::new(theme, catalog, vault_dir, initial_file, initial_view, window, cx))
+            cx.new(|cx| NotesView::new(theme, catalog, cfg, window, cx))
         })
         .detach();
     });
