@@ -10,8 +10,10 @@ use gpui::{AppContext, Application, Bounds, TitlebarOptions, WindowBounds, Windo
 use gpui_renku::RenkuPlatform;
 use renku_kit::HaikuTheme;
 use renku_notes::i18n::{APP_SIGNATURE, Catalog};
-use renku_notes::model::safe_ui_scale;
-use renku_notes::storage::default_vault_dir;
+use renku_notes::model::{ViewMode, extract_title_and_snippet, safe_ui_scale};
+use renku_notes::storage::{
+    default_vault_dir, export_note_html, export_note_markdown, read_note_content,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -19,11 +21,14 @@ fn print_help() {
     println!("Notes — Native Markdown & BFS-Indexed Notes for RenkuOS");
     println!();
     println!("Usage: renku-notes [options] [file.md]");
-    println!("  --vault <dir>       Use a custom notes vault directory (default: ~/Notes)");
-    println!("  --file <path>       Open a standalone Markdown file");
-    println!("  --dark / --light    Force Dark or Light theme");
-    println!("  --locale <locale>   Override locale (en, de, es, fr, ja)");
-    println!("  -h, --help          Show this help message");
+    println!("  --vault <dir>           Use a custom notes vault directory (default: ~/Notes)");
+    println!("  --file <path>           Open a standalone Markdown file");
+    println!("  --view <edit|split|preview> Initial editor/preview view mode");
+    println!("  --export-html <out.html> Headlessly export --file as HTML5");
+    println!("  --export-md <out.md>     Headlessly export --file as Markdown");
+    println!("  --dark / --light        Force Dark or Light theme");
+    println!("  --locale <locale>       Override locale (en, de, es, fr, ja)");
+    println!("  -h, --help              Show this help message");
 }
 
 fn resolve_cli_path(raw: &str) -> PathBuf {
@@ -40,6 +45,9 @@ fn resolve_cli_path(raw: &str) -> PathBuf {
 fn main() -> ExitCode {
     let mut vault_dir = default_vault_dir();
     let mut initial_file: Option<PathBuf> = None;
+    let mut initial_view = ViewMode::Split;
+    let mut export_html_out: Option<PathBuf> = None;
+    let mut export_md_out: Option<PathBuf> = None;
     let mut force_dark: Option<bool> = None;
     let mut locale_override: Option<String> = None;
 
@@ -64,6 +72,29 @@ fn main() -> ExitCode {
                 };
                 initial_file = Some(resolve_cli_path(&p));
             }
+            "--view" => match args.next().as_deref() {
+                Some("edit") => initial_view = ViewMode::Edit,
+                Some("split") => initial_view = ViewMode::Split,
+                Some("preview") => initial_view = ViewMode::Preview,
+                _ => {
+                    eprintln!("Error: --view requires 'edit', 'split', or 'preview'");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--export-html" => match args.next() {
+                Some(p) => export_html_out = Some(resolve_cli_path(&p)),
+                None => {
+                    eprintln!("Error: --export-html requires an output path");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--export-md" => match args.next() {
+                Some(p) => export_md_out = Some(resolve_cli_path(&p)),
+                None => {
+                    eprintln!("Error: --export-md requires an output path");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--dark" => force_dark = Some(true),
             "--light" => force_dark = Some(false),
             "--locale" => {
@@ -81,6 +112,40 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    }
+
+    if export_html_out.is_some() || export_md_out.is_some() {
+        let Some(src) = initial_file.as_ref() else {
+            eprintln!("[ERROR] --export-html / --export-md requires --file <path>");
+            return ExitCode::FAILURE;
+        };
+        let content = match read_note_content(src) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[ERROR] read note failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let fallback_name = src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled");
+        let (title, _, _) = extract_title_and_snippet(&content, fallback_name);
+        if let Some(out) = export_html_out {
+            if let Err(e) = export_note_html(&out, &title, &content) {
+                eprintln!("[ERROR] export HTML failed: {e}");
+                return ExitCode::FAILURE;
+            }
+            println!("[OK] exported HTML -> {}", out.display());
+        }
+        if let Some(out) = export_md_out {
+            if let Err(e) = export_note_markdown(&out, &content) {
+                eprintln!("[ERROR] export Markdown failed: {e}");
+                return ExitCode::FAILURE;
+            }
+            println!("[OK] exported Markdown -> {}", out.display());
+        }
+        return ExitCode::SUCCESS;
     }
 
     let catalog = Catalog::load_for_locale(locale_override.as_deref());
@@ -131,7 +196,7 @@ fn main() -> ExitCode {
         };
         cx.open_window(options, move |window, cx| {
             window.set_rem_size(px(16.0 * ui_scale));
-            cx.new(|cx| NotesView::new(theme, catalog, vault_dir, initial_file, window, cx))
+            cx.new(|cx| NotesView::new(theme, catalog, vault_dir, initial_file, initial_view, window, cx))
         })
         .detach();
     });

@@ -235,6 +235,7 @@ impl NotesView {
         catalog: Catalog,
         vault_dir: PathBuf,
         initial_file: Option<PathBuf>,
+        initial_view: ViewMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -253,7 +254,7 @@ impl NotesView {
             filter: FolderFilter::AllNotes,
             search_query: String::new(),
             search_focused: false,
-            view_mode: ViewMode::Split,
+            view_mode: initial_view,
             show_sidebar: true,
             active_note: None,
             editor: EditorBuffer::new(""),
