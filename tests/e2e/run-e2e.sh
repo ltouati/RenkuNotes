@@ -186,7 +186,7 @@ cmd empty-trash
 sleep 400
 marker $E2E_MARKERS/m_empty_modal.txt
 sleep 900
-cmd cancel-empty-trash
+key enter
 sleep 300
 marker $E2E_MARKERS/m_empty_cancelled.txt
 cmd restore

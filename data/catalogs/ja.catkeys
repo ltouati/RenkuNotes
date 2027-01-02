@@ -92,3 +92,15 @@ Permanently delete all notes in Trash? This cannot be undone.	Notes		ゴミ箱�
 Opened link	Notes		リンクを開きました
 Copied link to clipboard	Notes		リンクをクリップボードにコピーしました
 Blocked unsafe link	Notes		安全でないリンクをブロックしました
+Notes	Notes		メモ
+Selected start page {start} exceeds document length ({total})	Notes		選択された開始ページ（{start}）が文書のページ数（{total}）を超えています
+Invalid page range {first}–{last}	Notes		無効なページ範囲（{first}〜{last}）
+WelcomeTitle	Notes		メモへようこそ
+WelcomeIntro	Notes		シンプルな **Markdown** で書けます — すべてのメモは `~/Notes` に `.md` ファイルとして保存され、検索用に自動インデックスされます。
+WelcomeChecklistHeading	Notes		クイックチェックリスト
+WelcomeCheck1	Notes		**編集**・**分割**・**プレビュー**を切り替え（`Alt+1` / `Alt+2` / `Alt+3`）
+WelcomeCheck2	Notes		プレビューまたは分割モードでこのチェックボックスをクリックして切り替え
+WelcomeCheck3	Notes		フォルダ（`Alt+Shift+N`）やインラインの `#タグ` で整理
+WelcomeCheck4	Notes		**ファイル**メニューから印刷（`Alt+P`）や HTML / Markdown 書き出し
+WelcomeCodeHeading	Notes		コードスニペット
+WelcomeTip	Notes		ヒント：`Alt+N` で新規メモ、`Alt+F` で検索、`Alt+L` でチェックリスト行を切り替えられます。

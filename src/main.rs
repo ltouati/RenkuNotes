@@ -221,10 +221,11 @@ fn main() -> ExitCode {
         let win_w = (1140.0 * ui_scale).round().min(max_w);
         let win_h = (720.0 * ui_scale).round().min(max_h);
         let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+        let window_title = catalog.tr("Notes").to_string();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some("Notes".into()),
+                title: Some(window_title.into()),
                 ..Default::default()
             }),
             focus: true,

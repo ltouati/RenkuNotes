@@ -12,10 +12,10 @@ use gpui::{
 };
 use renku_kit::animation::{Motion, RenkuAnimateExt};
 use renku_kit::{
-    DialogAction, DialogSpec, HaikuTheme, MenuBarState, MenuItem, ScrollBarState,
-    menu_dropdown_width, renku_dialog_modal_animated, renku_menu_bar_backdrop,
-    renku_menu_bar_height, renku_menu_bar_with_submenus, renku_popup_menu_items,
-    renku_vertical_scrollbar, user_home_dir,
+    CaretBlinkState, DialogAction, DialogSpec, HaikuTheme, MenuBarState, MenuItem, ScrollBarState,
+    format_localized_single_pass, menu_dropdown_width, renku_dialog_modal_animated,
+    renku_menu_bar_backdrop, renku_menu_bar_height, renku_menu_bar_with_submenus,
+    renku_popup_menu_items, renku_tooltip, renku_vertical_scrollbar, user_home_dir,
 };
 use renku_notes::e2e::{E2eAction, read_e2e_actions_bounded, write_e2e_marker};
 use renku_notes::editor::{EditorBuffer, VisualRow, wrap_line_visual_rows};
@@ -101,30 +101,61 @@ fn spawn_vault_worker() -> mpsc::Sender<VaultJob> {
         });
     tx
 }
-const WELCOME_NOTE_CONTENT: &str = "\
-# Welcome to Notes
+fn build_welcome_note(catalog: &Catalog) -> String {
+    format!(
+        "\
+# {title}
 
-Write in clean **Markdown** — every note is saved as a plain `.md` file in `~/Notes` with native BFS attributes for Spotlight and Tracker.
+{intro}
 
-## Quick Checklist
+## {chk_heading}
 
-- [x] Switch between **Edit**, **Split**, and **Preview** (`Alt+1` / `Alt+2` / `Alt+3`)
-- [ ] Click this checkbox in Preview or Split mode to toggle it live
-- [ ] Organize with folders (`Alt+Shift+N`) or inline `#tags`
-- [ ] Print (`Alt+P`) or export as HTML / Markdown from the **File** menu
+- [x] {chk1}
+- [ ] {chk2}
+- [ ] {chk3}
+- [ ] {chk4}
 
-## Code Snippets
+## {code_heading}
 
 ```rust
-fn main() {
+fn main() {{
     println!(\"Hello from RenkuOS Notes!\");
-}
+}}
 ```
 
-> Tip: Press `Alt+N` for a new note, `Alt+F` to search, and `Alt+L` to toggle a checklist line.
+> {tip}
 
 #welcome #renku
-";
+",
+        title = catalog.tr("WelcomeTitle"),
+        intro = catalog.tr("WelcomeIntro"),
+        chk_heading = catalog.tr("WelcomeChecklistHeading"),
+        chk1 = catalog.tr("WelcomeCheck1"),
+        chk2 = catalog.tr("WelcomeCheck2"),
+        chk3 = catalog.tr("WelcomeCheck3"),
+        chk4 = catalog.tr("WelcomeCheck4"),
+        code_heading = catalog.tr("WelcomeCodeHeading"),
+        tip = catalog.tr("WelcomeTip"),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaretTarget {
+    NewFolder,
+    Search,
+    Editor,
+}
+
+struct NotesTooltip {
+    theme: HaikuTheme,
+    text: String,
+}
+
+impl Render for NotesTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        renku_tooltip(&self.theme, self.text.clone())
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct NotesLaunchConfig {
@@ -211,6 +242,7 @@ pub struct NotesView {
     context_menu: Option<ContextMenuState>,
     new_folder_dialog: Option<NewFolderDialog>,
     confirm_empty_trash: bool,
+    caret_blink: CaretBlinkState,
     status_toast: Option<(String, Instant)>,
     last_opened_link: Option<String>,
     headless: bool,
@@ -292,6 +324,7 @@ impl NotesView {
             context_menu: None,
             new_folder_dialog: None,
             confirm_empty_trash: false,
+            caret_blink: CaretBlinkState::new(),
             status_toast: None,
             last_opened_link: None,
             headless: config.headless,
@@ -329,11 +362,12 @@ impl NotesView {
         if let Some(file_path) = config.initial_file {
             view.open_external_or_vault_file(file_path, cx);
         } else {
-            if view.notes.is_empty()
-                && let Ok(created) = create_note(&view.vault_dir, None, WELCOME_NOTE_CONTENT)
-            {
-                view.reload_vault_sync();
-                view.select_note_by_path(&created, cx);
+            if view.notes.is_empty() {
+                let welcome = build_welcome_note(&view.catalog);
+                if let Ok(created) = create_note(&view.vault_dir, None, &welcome) {
+                    view.reload_vault_sync();
+                    view.select_note_by_path(&created, cx);
+                }
             }
             if view.active_note.is_none()
                 && let Some(first) = view.notes.iter().find(|n| !n.in_trash).cloned()
@@ -766,8 +800,11 @@ impl NotesView {
         if matches!(self.filter, FolderFilter::Trash | FolderFilter::Pinned) {
             self.filter = FolderFilter::AllNotes;
         }
-        let template = "# New Note\n\n";
-        match create_note(&self.vault_dir, target_folder.as_deref(), template) {
+        let new_note_title = self.catalog.tr("New Note").to_string();
+        let template = format!("# {new_note_title}\n\n");
+        let heading_col = 2 + new_note_title.chars().count();
+        let word_count = template.split_whitespace().count();
+        match create_note(&self.vault_dir, target_folder.as_deref(), &template) {
             Ok(path) => {
                 let now_epoch = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -776,18 +813,19 @@ impl NotesView {
                 let new_meta = NoteMeta {
                     path: path.clone(),
                     folder: target_folder.unwrap_or_default(),
-                    title: "New Note".to_string(),
+                    title: new_note_title,
                     snippet: String::new(),
                     tags: Vec::new(),
                     pinned: false,
                     in_trash: false,
                     external: false,
                     modified_epoch: now_epoch,
-                    word_count: 2,
+                    word_count,
                 };
                 self.notes.insert(0, new_meta.clone());
                 self.open_note_meta(new_meta, cx);
-                self.editor.set_cursor(0, 10);
+                self.editor.set_cursor(0, heading_col);
+                self.caret_blink.reset();
                 if self.view_mode == ViewMode::Preview {
                     self.view_mode = ViewMode::Split;
                 }
@@ -1127,6 +1165,14 @@ impl NotesView {
         let printed_word = self.catalog.tr("Printed").to_string();
         let pages_word = self.catalog.tr("pages").to_string();
         let fail_prefix = self.catalog.tr("Print failed").to_string();
+        let start_exceeds_tpl = self
+            .catalog
+            .tr("Selected start page {start} exceeds document length ({total})")
+            .to_string();
+        let invalid_range_tpl = self
+            .catalog
+            .tr("Invalid page range {first}–{last}")
+            .to_string();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -1149,15 +1195,22 @@ impl NotesView {
                     );
                     let exact_total = doc.total_pages();
                     if info.first_page > exact_total {
-                        return Err(format!(
-                            "Selected start page {} exceeds document length ({exact_total})",
-                            info.first_page
+                        let start_s = info.first_page.to_string();
+                        let total_s = exact_total.to_string();
+                        return Err(format_localized_single_pass(
+                            &start_exceeds_tpl,
+                            &[("{start}", &start_s), ("{total}", &total_s)],
                         ));
                     }
                     let first = info.first_page.max(1);
                     let last = info.last_page.min(exact_total);
                     if last < first {
-                        return Err(format!("Invalid page range {first}..={last}"));
+                        let first_s = first.to_string();
+                        let last_s = last.to_string();
+                        return Err(format_localized_single_pass(
+                            &invalid_range_tpl,
+                            &[("{first}", &first_s), ("{last}", &last_s)],
+                        ));
                     }
                     job.begin()?;
                     let mut spooled = 0usize;
@@ -1269,6 +1322,7 @@ impl NotesView {
                     error: None,
                     selected_all: false,
                 });
+                self.caret_blink.reset();
             }
             NotesCmd::OpenFile => self.open_file_panel(cx),
             NotesCmd::OpenRecent(idx) => {
@@ -1413,6 +1467,7 @@ impl NotesView {
             NotesCmd::DuplicateNote => self.duplicate_active_note(cx),
             NotesCmd::FocusSearch => {
                 self.search_focused = true;
+                self.caret_blink.reset();
             }
             NotesCmd::TogglePin => self.toggle_active_pin(cx),
             NotesCmd::FormatBold => {
@@ -1522,6 +1577,7 @@ impl NotesView {
                         self.schedule_autosave(cx);
                     }
                 }
+                self.caret_blink.reset();
                 cx.notify();
             }
             E2eAction::Key(k) => {
@@ -1686,11 +1742,11 @@ impl NotesView {
         let mods = event.keystroke.modifiers;
         let cmd_mod = is_cmd_modifier(mods);
 
-        // 0. Empty Trash confirmation modal capture
+        // 0. Empty Trash confirmation modal capture (Cancel is the safe default;
+        // Enter/Escape both dismiss safely so accidental Enter never wipes Trash)
         if self.confirm_empty_trash {
             match key {
-                "escape" => self.cancel_empty_trash(),
-                "enter" | "return" => self.confirm_empty_trash_action(cx),
+                "escape" | "enter" | "return" => self.cancel_empty_trash(),
                 _ => {}
             }
             cx.notify();
@@ -1699,6 +1755,7 @@ impl NotesView {
 
         // 1. Modal dialog input capture
         if self.new_folder_dialog.is_some() {
+            self.caret_blink.reset();
             if cmd_mod {
                 match key {
                     "v" => {
@@ -1825,6 +1882,7 @@ impl NotesView {
 
         // 3. Search input intercepts search-scoped shortcuts BEFORE global note-mutating shortcuts
         if self.search_focused {
+            self.caret_blink.reset();
             self.menu_bar.close();
             self.open_submenu = None;
             if cmd_mod {
@@ -2014,6 +2072,7 @@ impl NotesView {
             _ => {}
         }
 
+        self.caret_blink.reset();
         self.ensure_cursor_visible();
         if modified {
             self.schedule_autosave(cx);
@@ -2226,7 +2285,21 @@ impl Render for NotesView {
             },
         );
 
-        let toolbar_el = self.render_toolbar(pal, s, toolbar_h, cx);
+        let active_caret = if window.is_window_active() {
+            self.active_caret_target()
+        } else {
+            None
+        };
+        self.caret_blink.ensure(active_caret.is_some(), cx);
+        let caret_visible = active_caret.is_some() && self.caret_blink.is_visible();
+
+        let toolbar_el = self.render_toolbar(
+            pal,
+            s,
+            toolbar_h,
+            active_caret == Some(CaretTarget::Search) && caret_visible,
+            cx,
+        );
         let sidebar_el = self.show_sidebar.then(|| {
             self.render_sidebar(pal, s, sidebar_w, body_h, all_count, pinned_count, trash_count, cx)
         });
@@ -2234,8 +2307,17 @@ impl Render for NotesView {
         let workspace_x = sidebar_w + list_w;
         let workspace_y = menu_bar_h + toolbar_h;
         let workspace_w = (vp_w - workspace_x).max(240.0);
-        let workspace_el =
-            self.render_workspace(pal, s, workspace_x, workspace_y, workspace_w, body_h, window, cx);
+        let workspace_el = self.render_workspace(
+            pal,
+            s,
+            workspace_x,
+            workspace_y,
+            workspace_w,
+            body_h,
+            active_caret == Some(CaretTarget::Editor) && caret_visible,
+            window,
+            cx,
+        );
         let status_bar_el = self.render_status_bar(pal, s, status_bar_h, filtered.len());
 
         let ent_bd = cx.entity().clone();
@@ -2247,7 +2329,12 @@ impl Render for NotesView {
             });
         });
         let context_menu_overlay = self.render_context_menu(vp_w, vp_h, cx);
-        let dialog_overlay = self.render_new_folder_dialog(pal, s, cx);
+        let dialog_overlay = self.render_new_folder_dialog(
+            pal,
+            s,
+            active_caret == Some(CaretTarget::NewFolder) && caret_visible,
+            cx,
+        );
         let empty_trash_overlay = self.render_empty_trash_dialog(pal, s, cx);
 
         div()
@@ -2335,15 +2422,52 @@ impl NotesView {
         }
     }
 
+    fn active_caret_target(&self) -> Option<CaretTarget> {
+        if self.confirm_empty_trash
+            || self.menu_bar.open_menu.is_some()
+            || self.context_menu.is_some()
+        {
+            return None;
+        }
+        if let Some(dlg) = &self.new_folder_dialog {
+            return (!dlg.selected_all).then_some(CaretTarget::NewFolder);
+        }
+        if self.search_focused {
+            return (!self.search_selected_all).then_some(CaretTarget::Search);
+        }
+        if self.view_mode != ViewMode::Preview
+            && self.active_is_editable()
+            && !self.editor.has_selection()
+        {
+            return Some(CaretTarget::Editor);
+        }
+        None
+    }
+
+    fn caret_width_px(s: f32) -> f32 {
+        (1.5 * s).clamp(1.5, 2.0)
+    }
+
+    fn render_inline_caret(width_px: f32, height_px: f32, color: u32, visible: bool) -> gpui::Div {
+        div()
+            .flex_shrink_0()
+            .w(px(width_px))
+            .h(px(height_px))
+            .when(visible, |d| d.bg(rgb(color)))
+    }
+
     fn render_toolbar(
         &self,
         pal: NotesPalette,
         s: f32,
         bar_h: f32,
+        search_caret_visible: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let ctrl_h = (28.0 * s).round();
         let search_w = (230.0 * s).round();
+        let caret_w = Self::caret_width_px(s);
+        let caret_h = (14.0 * s).round();
         let is_pinned = self.active_note.as_ref().is_some_and(|n| n.pinned);
         let can_pin = self
             .active_note
@@ -2412,6 +2536,7 @@ impl NotesView {
                                 this.context_menu = None;
                                 this.editor_selecting = false;
                                 this.search_focused = true;
+                                this.caret_blink.reset();
                                 cx.notify();
                             }))
                             .child(
@@ -2419,22 +2544,64 @@ impl NotesView {
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_color(rgb(if self.search_query.is_empty() {
-                                        pal.muted
-                                    } else {
-                                        pal.text
-                                    }))
-                                    .child(if self.search_query.is_empty() {
-                                        if self.search_focused {
-                                            "|".to_string()
-                                        } else {
-                                            self.catalog.tr("Search (Alt+F)…").to_string()
-                                        }
-                                    } else if self.search_focused {
-                                        format!("{}|", self.search_query)
-                                    } else {
-                                        self.search_query.clone()
+                                    .flex()
+                                    .items_center()
+                                    .when(self.search_query.is_empty(), |row| {
+                                        row.when(self.search_focused, |r| {
+                                            r.child(
+                                                Self::render_inline_caret(
+                                                    caret_w,
+                                                    caret_h,
+                                                    pal.accent,
+                                                    search_caret_visible,
+                                                )
+                                                .mr(px((1.0 * s).round())),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .min_w(px(0.0))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_color(rgb(pal.muted))
+                                                .child(
+                                                    self.catalog
+                                                        .tr("Search (Alt+F)…")
+                                                        .to_string(),
+                                                ),
+                                        )
+                                    })
+                                    .when(!self.search_query.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .min_w(px(0.0))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_color(rgb(pal.text))
+                                                .when(
+                                                    self.search_focused && self.search_selected_all,
+                                                    |d| {
+                                                        d.px(px((2.0 * s).round()))
+                                                            .rounded(px((2.0 * s).round()))
+                                                            .bg(rgb(pal.accent_soft))
+                                                    },
+                                                )
+                                                .child(self.search_query.clone()),
+                                        )
+                                        .when(
+                                            self.search_focused && !self.search_selected_all,
+                                            |r| {
+                                                r.child(
+                                                    Self::render_inline_caret(
+                                                        caret_w,
+                                                        caret_h,
+                                                        pal.accent,
+                                                        search_caret_visible,
+                                                    )
+                                                    .ml(px((1.0 * s).round())),
+                                                )
+                                            },
+                                        )
                                     }),
                             )
                             .when(!self.search_query.is_empty(), |d| {
@@ -2672,6 +2839,7 @@ impl NotesView {
                                     error: None,
                                     selected_all: false,
                                 });
+                                this.caret_blink.reset();
                                 cx.notify();
                             }))
                             .child(format!("+ {new_label}"))
@@ -3063,6 +3231,7 @@ impl NotesView {
         workspace_y: f32,
         workspace_w: f32,
         height: f32,
+        editor_caret_visible: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -3163,6 +3332,7 @@ impl NotesView {
                 pane_h,
                 show_preview,
                 !note.in_trash,
+                editor_caret_visible,
                 window,
                 cx,
             )
@@ -3207,6 +3377,19 @@ impl NotesView {
         }
     }
 
+    fn fmt_chip_tooltip(&self, cmd: &NotesCmd) -> String {
+        match cmd {
+            NotesCmd::FormatBold => format!("{} (Alt+B)", self.catalog.tr("Bold")),
+            NotesCmd::FormatItalic => format!("{} (Alt+I)", self.catalog.tr("Italic")),
+            NotesCmd::FormatCode => format!("{} (Alt+K)", self.catalog.tr("Inline Code")),
+            NotesCmd::FormatHeading => format!("{} (Alt+H)", self.catalog.tr("Heading")),
+            NotesCmd::FormatChecklist => format!("{} (Alt+L)", self.catalog.tr("Checklist")),
+            NotesCmd::FormatBullet => self.catalog.tr("Bullet List").to_string(),
+            NotesCmd::FormatCodeBlock => self.catalog.tr("Code Block").to_string(),
+            _ => String::new(),
+        }
+    }
+
     fn fmt_chip(
         &self,
         id: &'static str,
@@ -3218,6 +3401,8 @@ impl NotesView {
     ) -> impl IntoElement + use<> {
         let bold = matches!(cmd, NotesCmd::FormatBold | NotesCmd::FormatHeading);
         let italic = matches!(cmd, NotesCmd::FormatItalic);
+        let tooltip_theme = self.theme;
+        let tooltip_text = self.fmt_chip_tooltip(&cmd);
         div()
             .id(id)
             .h(px((22.0 * s).round()))
@@ -3232,6 +3417,14 @@ impl NotesView {
             .flex()
             .items_center()
             .justify_center()
+            .tooltip(move |_window, cx| {
+                let text = tooltip_text.clone();
+                cx.new(move |_| NotesTooltip {
+                    theme: tooltip_theme,
+                    text,
+                })
+                .into()
+            })
             .on_click(cx.listener(move |this, _, win, cx| {
                 this.search_focused = false;
                 this.dispatch_cmd(cmd.clone(), win, cx);
@@ -3250,6 +3443,7 @@ impl NotesView {
         height: f32,
         has_right_border: bool,
         editable: bool,
+        editor_caret_visible: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -3379,15 +3573,15 @@ impl NotesView {
                 )
             });
 
-            // Compute exact zero-width absolute caret overlay — ZERO text movement ever!
-            let caret_overlay = show_caret.then(|| {
+            // Compute exact zero-width absolute blinking caret overlay — ZERO text movement ever!
+            let caret_overlay = (show_caret && editor_caret_visible).then(|| {
                 let caret_byte = vr.display_byte_for_col(self.editor.cursor_col);
                 let cx_px = f32::from(shaped.x_for_index(caret_byte));
                 div()
                     .absolute()
                     .top(px((3.0 * s).round()))
                     .left(px(cx_px))
-                    .w(px((2.0 * s).round().max(2.0)))
+                    .w(px(Self::caret_width_px(s)))
                     .h(px((line_h - 6.0 * s).max(12.0)))
                     .bg(rgb(pal.accent))
             });
@@ -3449,6 +3643,7 @@ impl NotesView {
                                     this.editor_selecting = true;
                                 }
                             }
+                            this.caret_blink.reset();
                             cx.notify();
                         }),
                     )
@@ -3562,6 +3757,7 @@ impl NotesView {
                             this.editor
                                 .set_cursor_ext(last_line, last_col, ev.modifiers.shift);
                             this.editor_selecting = false;
+                            this.caret_blink.reset();
                             cx.notify();
                         }),
                     )
@@ -4468,9 +4664,12 @@ impl NotesView {
         &self,
         pal: NotesPalette,
         s: f32,
+        caret_visible: bool,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let dlg = self.new_folder_dialog.as_ref()?;
+        let caret_w = Self::caret_width_px(s);
+        let caret_h = (16.0 * s).round();
         let body = div()
             .w_full()
             .flex()
@@ -4491,16 +4690,47 @@ impl NotesView {
                     }))
                     .flex()
                     .items_center()
+                    .overflow_hidden()
                     .text_sm()
-                    .text_color(rgb(if dlg.name.is_empty() {
-                        pal.muted
-                    } else {
-                        pal.text
-                    }))
-                    .child(if dlg.name.is_empty() {
-                        format!("{}|", self.catalog.tr("Folder name…"))
-                    } else {
-                        format!("{}|", dlg.name)
+                    .when(dlg.name.is_empty(), |row| {
+                        row.child(
+                            Self::render_inline_caret(caret_w, caret_h, pal.accent, caret_visible)
+                                .mr(px((1.0 * s).round())),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(rgb(pal.muted))
+                                .child(self.catalog.tr("Folder name…").to_string()),
+                        )
+                    })
+                    .when(!dlg.name.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(rgb(pal.text))
+                                .when(dlg.selected_all, |d| {
+                                    d.px(px((2.0 * s).round()))
+                                        .rounded(px((2.0 * s).round()))
+                                        .bg(rgb(pal.accent_soft))
+                                })
+                                .child(dlg.name.clone()),
+                        )
+                        .when(!dlg.selected_all, |r| {
+                            r.child(
+                                Self::render_inline_caret(
+                                    caret_w,
+                                    caret_h,
+                                    pal.accent,
+                                    caret_visible,
+                                )
+                                .ml(px((1.0 * s).round())),
+                            )
+                        })
                     }),
             )
             .children(dlg.error.as_ref().map(|err| {
@@ -4532,6 +4762,12 @@ impl NotesView {
                 });
             },
         ))
+    }
+
+    fn empty_trash_dialog_spec(&self) -> DialogSpec {
+        DialogSpec::new(self.catalog.tr("Empty Trash?"))
+            .action(DialogAction::default_action(self.catalog.tr("Cancel")))
+            .action(DialogAction::standard(self.catalog.tr("Empty Trash")))
     }
 
     fn render_empty_trash_dialog(
@@ -4572,9 +4808,7 @@ impl NotesView {
                     ),
             );
 
-        let spec = DialogSpec::new(self.catalog.tr("Empty Trash?"))
-            .action(DialogAction::standard(self.catalog.tr("Cancel")))
-            .action(DialogAction::primary(self.catalog.tr("Empty Trash")));
+        let spec = self.empty_trash_dialog_spec();
 
         let ent = cx.entity().clone();
         Some(renku_dialog_modal_animated(
@@ -5143,7 +5377,7 @@ mod tests {
                 });
                 assert!(trashed_again.exists(), "Cancel/Esc must preserve trashed notes");
 
-                // Click Empty Trash button in Trash banner -> opens confirmation -> Enter confirms
+                // Click Empty Trash button in Trash banner -> opens confirmation -> Enter safely cancels!
                 draw(cx);
                 click_at(cx, any_win, 1085.0, menu_h + 42.0 + 18.0);
                 let _ = handle.update(cx, |view, _, _| {
@@ -5151,16 +5385,42 @@ mod tests {
                         view.confirm_empty_trash,
                         "Trash banner Empty Trash button must open confirmation modal"
                     );
+                    let spec = view.empty_trash_dialog_spec();
+                    assert_eq!(spec.actions.len(), 2);
+                    assert_eq!(spec.actions[0].label, "Cancel");
+                    assert_eq!(spec.actions[0].style, renku_kit::ButtonStyle::Default);
+                    assert_eq!(spec.actions[1].label, "Empty Trash");
+                    assert_eq!(spec.actions[1].style, renku_kit::ButtonStyle::Standard);
                 });
                 assert!(trashed_again.exists());
                 dispatch(cx, key_down("enter"));
                 let _ = handle.update(cx, |view, _, _| {
+                    assert!(
+                        !view.confirm_empty_trash,
+                        "Enter must safely dismiss Empty Trash confirmation"
+                    );
+                    assert!(
+                        view.notes.iter().any(|n| n.in_trash),
+                        "Enter must NEVER permanently wipe Trash"
+                    );
+                });
+                assert!(
+                    trashed_again.exists(),
+                    "Accidental Enter must preserve trashed notes on disk"
+                );
+
+                // Re-open confirmation and explicitly confirm emptying Trash
+                draw(cx);
+                click_at(cx, any_win, 1085.0, menu_h + 42.0 + 18.0);
+                let _ = handle.update(cx, |view, _, cx| {
+                    assert!(view.confirm_empty_trash);
+                    view.confirm_empty_trash_action(cx);
                     assert!(!view.confirm_empty_trash);
                     assert!(!view.notes.iter().any(|n| n.in_trash));
                 });
                 assert!(
                     !trashed_again.exists(),
-                    "Confirm/Enter must permanently empty .Trash on disk"
+                    "Explicit Empty Trash confirmation must permanently empty .Trash on disk"
                 );
 
                 passed_win.set(true);
@@ -5781,5 +6041,228 @@ quit
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn headless_blinking_caret_idle_disarm_localized_welcome_and_tooltips() {
+        // Verify Haiku 500ms caret blink cadence and zero-jargon localized welcome notes
+        let blink_check = CaretBlinkState::new();
+        assert!(blink_check.is_visible_at(0));
+        assert!(blink_check.is_visible_at(499));
+        assert!(!blink_check.is_visible_at(500));
+        assert!(blink_check.is_visible_at(1000));
+
+        for lang in ["en", "fr", "de", "es", "ja"] {
+            let cat = Catalog::load_for_locale(Some(lang));
+            let welcome = build_welcome_note(&cat);
+            assert!(
+                !welcome.contains("BFS"),
+                "Welcome note for {lang} must not expose BFS jargon"
+            );
+            assert!(
+                welcome.starts_with(&format!("# {}\n", cat.tr("WelcomeTitle"))),
+                "Welcome note title must be localized for {lang}"
+            );
+        }
+
+        let tmp = make_test_dir("caret_i18n_fr");
+        let platform = RenkuPlatform::new_headless_software(2);
+        let vault = tmp.clone();
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1140.0), px(720.0)), cx);
+            let passed_win = passed_app.clone();
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::load_for_locale(Some("fr"));
+                    let cfg = NotesLaunchConfig {
+                        vault_dir: vault,
+                        initial_file: None,
+                        initial_view: ViewMode::Split,
+                        e2e_actions_path: None,
+                        headless: true,
+                    };
+                    cx.new(|cx| NotesView::new(theme, catalog, cfg, window, cx))
+                },
+            );
+
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+
+                // 1. Fresh vault welcome note is localized in French with no BFS jargon
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    let text = view.editor.text();
+                    assert!(text.contains("Bienvenue dans Notes"));
+                    assert!(text.contains("indexée automatiquement pour la recherche"));
+                    assert!(!text.contains("BFS"));
+
+                    // Formatting chip tooltips are localized in French
+                    assert_eq!(view.fmt_chip_tooltip(&NotesCmd::FormatBold), "Gras (Alt+B)");
+                    assert_eq!(
+                        view.fmt_chip_tooltip(&NotesCmd::FormatItalic),
+                        "Italique (Alt+I)"
+                    );
+                    assert_eq!(
+                        view.fmt_chip_tooltip(&NotesCmd::FormatCode),
+                        "Code en ligne (Alt+K)"
+                    );
+                    assert_eq!(
+                        view.fmt_chip_tooltip(&NotesCmd::FormatHeading),
+                        "Titre (Alt+H)"
+                    );
+                    assert_eq!(
+                        view.fmt_chip_tooltip(&NotesCmd::FormatChecklist),
+                        "Liste de tâches (Alt+L)"
+                    );
+                    assert_eq!(
+                        view.fmt_chip_tooltip(&NotesCmd::FormatBullet),
+                        "Liste à puces"
+                    );
+                    assert_eq!(
+                        view.fmt_chip_tooltip(&NotesCmd::FormatCodeBlock),
+                        "Bloc de code"
+                    );
+
+                    // Editor caret is active and blink timer is armed
+                    assert_eq!(view.active_caret_target(), Some(CaretTarget::Editor));
+                    assert!(view.caret_blink.is_timer_armed());
+                });
+
+                // 2. New Note uses localized "Nouvelle note" title and accurate cursor column
+                let _ = handle.update(cx, |view, win, cx| {
+                    view.dispatch_cmd(NotesCmd::NewNote, win, cx);
+                    assert_eq!(
+                        view.active_note.as_ref().map(|n| n.title.as_str()),
+                        Some("Nouvelle note")
+                    );
+                    assert_eq!(view.editor.text(), "# Nouvelle note\n\n");
+                    assert_eq!(view.editor.cursor_line, 0);
+                    assert_eq!(view.editor.cursor_col, 2 + "Nouvelle note".chars().count());
+                });
+
+                // 3. Editor selection disarms caret timer to 0 Hz idle
+                dispatch(cx, cmd_key("a", false));
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(view.editor.has_selection());
+                    assert_eq!(view.active_caret_target(), None);
+                    assert!(
+                        !view.caret_blink.is_timer_armed(),
+                        "Caret blink timer must disarm when editor has selection"
+                    );
+                });
+
+                // 4. Preview mode disarms caret timer to 0 Hz idle
+                dispatch(cx, cmd_key("3", false));
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.view_mode, ViewMode::Preview);
+                    assert_eq!(view.active_caret_target(), None);
+                    assert!(
+                        !view.caret_blink.is_timer_armed(),
+                        "Caret blink timer must disarm in Preview mode (0 Hz idle)"
+                    );
+                });
+
+                // 5. Search box arms caret while focused, disarms on SelectAll and on blur (Esc)
+                dispatch(cx, cmd_key("f", false));
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.active_caret_target(), Some(CaretTarget::Search));
+                    assert!(view.caret_blink.is_timer_armed());
+                });
+                dispatch(cx, key_char("a"));
+                draw(cx);
+                dispatch(cx, cmd_key("a", false));
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(view.search_selected_all);
+                    assert_eq!(view.active_caret_target(), None);
+                    assert!(!view.caret_blink.is_timer_armed());
+                });
+                dispatch(cx, key_down("escape")); // clears query
+                dispatch(cx, key_down("escape")); // unfocuses search
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(!view.search_focused);
+                    assert_eq!(view.active_caret_target(), None);
+                    assert!(
+                        !view.caret_blink.is_timer_armed(),
+                        "Unfocused search in Preview mode must disarm to 0 Hz idle"
+                    );
+                });
+
+                // 6. New Folder modal arms caret (renders empty with caret before placeholder, never "Folder name…|")
+                dispatch(cx, cmd_key("n", true));
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.active_caret_target(), Some(CaretTarget::NewFolder));
+                    assert!(view.caret_blink.is_timer_armed());
+                });
+                dispatch(cx, key_char("P"));
+                draw(cx);
+                dispatch(cx, key_down("escape"));
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(view.new_folder_dialog.is_none());
+                    assert_eq!(view.active_caret_target(), None);
+                    assert!(!view.caret_blink.is_timer_armed());
+                });
+
+                // 7. Empty Trash modal disarms caret and makes Cancel the safe default (localized in French)
+                dispatch(cx, cmd_key("2", false)); // back to Split
+                dispatch(cx, key_down("escape")); // clear earlier editor selection so caret arms
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.active_caret_target(), Some(CaretTarget::Editor));
+                    assert!(view.caret_blink.is_timer_armed());
+                    view.confirm_empty_trash = true;
+                });
+                draw(cx);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.active_caret_target(), None);
+                    assert!(
+                        !view.caret_blink.is_timer_armed(),
+                        "Empty Trash modal must disarm caret to 0 Hz idle"
+                    );
+                    let spec = view.empty_trash_dialog_spec();
+                    assert_eq!(spec.actions[0].label, "Annuler");
+                    assert_eq!(spec.actions[0].style, renku_kit::ButtonStyle::Default);
+                    assert_eq!(spec.actions[1].label, "Vider la corbeille");
+                    assert_eq!(spec.actions[1].style, renku_kit::ButtonStyle::Standard);
+                });
+                dispatch(cx, key_down("return"));
+                let _ = handle.update(cx, |view, _, _| {
+                    assert!(!view.confirm_empty_trash);
+                });
+
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(passed.get());
     }
 }

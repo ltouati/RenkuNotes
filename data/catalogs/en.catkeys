@@ -92,3 +92,15 @@ Permanently delete all notes in Trash? This cannot be undone.	Notes		Permanently
 Opened link	Notes		Opened link
 Copied link to clipboard	Notes		Copied link to clipboard
 Blocked unsafe link	Notes		Blocked unsafe link
+Notes	Notes		Notes
+Selected start page {start} exceeds document length ({total})	Notes		Selected start page {start} exceeds document length ({total})
+Invalid page range {first}–{last}	Notes		Invalid page range {first}–{last}
+WelcomeTitle	Notes		Welcome to Notes
+WelcomeIntro	Notes		Write in clean **Markdown** — every note is saved as a plain `.md` file in `~/Notes` and indexed automatically for search.
+WelcomeChecklistHeading	Notes		Quick Checklist
+WelcomeCheck1	Notes		Switch between **Edit**, **Split**, and **Preview** (`Alt+1` / `Alt+2` / `Alt+3`)
+WelcomeCheck2	Notes		Click this checkbox in Preview or Split mode to toggle it live
+WelcomeCheck3	Notes		Organize with folders (`Alt+Shift+N`) or inline `#tags`
+WelcomeCheck4	Notes		Print (`Alt+P`) or export as HTML / Markdown from the **File** menu
+WelcomeCodeHeading	Notes		Code Snippets
+WelcomeTip	Notes		Tip: Press `Alt+N` for a new note, `Alt+F` to search, and `Alt+L` to toggle a checklist line.

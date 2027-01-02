@@ -92,3 +92,15 @@ Permanently delete all notes in Trash? This cannot be undone.	Notes		Alle Notize
 Opened link	Notes		Link geöffnet
 Copied link to clipboard	Notes		Link in Zwischenablage kopiert
 Blocked unsafe link	Notes		Unsicherer Link blockiert
+Notes	Notes		Notizen
+Selected start page {start} exceeds document length ({total})	Notes		Gewählte Startseite {start} überschreitet die Dokumentlänge ({total})
+Invalid page range {first}–{last}	Notes		Ungültiger Seitenbereich {first}–{last}
+WelcomeTitle	Notes		Willkommen bei Notizen
+WelcomeIntro	Notes		Schreiben Sie in klarem **Markdown** — jede Notiz wird als einfache `.md`-Datei in `~/Notes` gespeichert und automatisch für die Suche indiziert.
+WelcomeChecklistHeading	Notes		Kurze Checkliste
+WelcomeCheck1	Notes		Wechseln Sie zwischen **Bearbeiten**, **Geteilt** und **Vorschau** (`Alt+1` / `Alt+2` / `Alt+3`)
+WelcomeCheck2	Notes		Klicken Sie im Vorschau- oder Geteilt-Modus auf dieses Kästchen, um es direkt umzuschalten
+WelcomeCheck3	Notes		Organisieren Sie Notizen mit Ordnern (`Alt+Shift+N`) oder `#Schlagwörtern`
+WelcomeCheck4	Notes		Drucken (`Alt+P`) oder als HTML / Markdown über das Menü **Datei** exportieren
+WelcomeCodeHeading	Notes		Code-Ausschnitte
+WelcomeTip	Notes		Tipp: Drücken Sie `Alt+N` für eine neue Notiz, `Alt+F` zum Suchen und `Alt+L` für eine Checklistenzeile.

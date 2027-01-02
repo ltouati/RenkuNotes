@@ -387,7 +387,9 @@ pub fn parse_inline(text: &str) -> Vec<MdSpan> {
             continue;
         }
 
-        let ch = text[i..].chars().next().unwrap();
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
         buf.push(ch);
         i += ch.len_utf8();
     }

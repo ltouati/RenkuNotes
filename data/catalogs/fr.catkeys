@@ -92,3 +92,15 @@ Permanently delete all notes in Trash? This cannot be undone.	Notes		Supprimer d
 Opened link	Notes		Lien ouvert
 Copied link to clipboard	Notes		Lien copié dans le presse-papiers
 Blocked unsafe link	Notes		Lien non sécurisé bloqué
+Notes	Notes		Notes
+Selected start page {start} exceeds document length ({total})	Notes		La page de début sélectionnée ({start}) dépasse la longueur du document ({total})
+Invalid page range {first}–{last}	Notes		Plage de pages invalide ({first}–{last})
+WelcomeTitle	Notes		Bienvenue dans Notes
+WelcomeIntro	Notes		Écrivez en **Markdown** — chaque note est enregistrée en fichier `.md` dans `~/Notes` et indexée automatiquement pour la recherche.
+WelcomeChecklistHeading	Notes		Liste rapide
+WelcomeCheck1	Notes		Basculez entre **Édition**, **Partagé** et **Aperçu** (`Alt+1` / `Alt+2` / `Alt+3`)
+WelcomeCheck2	Notes		Cliquez sur cette case en mode Aperçu ou Partagé pour la cocher directement
+WelcomeCheck3	Notes		Organisez vos notes avec des dossiers (`Alt+Shift+N`) ou des `#tags`
+WelcomeCheck4	Notes		Imprimez (`Alt+P`) ou exportez en HTML / Markdown depuis le menu **Fichier**
+WelcomeCodeHeading	Notes		Extraits de code
+WelcomeTip	Notes		Astuce : appuyez sur `Alt+N` pour une nouvelle note, `Alt+F` pour rechercher et `Alt+L` pour basculer une tâche.
